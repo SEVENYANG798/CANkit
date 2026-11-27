@@ -97,6 +97,7 @@ class Variable:
     kind: SymbolKind = SymbolKind.MEASUREMENT
     writable: bool = False  # True only for scalar VALUE CHARACTERISTIC
     characteristic_type: str = ""  # VALUE | CURVE | MAP | VAL_BLK | …
+    dims: tuple[int, ...] = ()  # axis lengths for CURVE/MAP (value table shape)
     symbol_link: str = ""  # ASAP2 SYMBOL_LINK linker name (if any)
     address_source: str = ""  # ecu_address | link_map | memory_segment | elf | …
 

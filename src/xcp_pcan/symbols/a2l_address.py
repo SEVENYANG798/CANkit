@@ -104,12 +104,62 @@ def parse_symbol_link(block: list[str]) -> tuple[str, int] | None:
     return None
 
 
+_CHAR_TYPES = frozenset(
+    {
+        "VALUE",
+        "ASCII",
+        "VAL_BLK",
+        "CURVE",
+        "MAP",
+        "CUBOID",
+        "CUBE_4",
+        "CUBE_5",
+    }
+)
+
+
+def characteristic_positional_address(block: list[str]) -> int | None:
+    """CANape / ASAP2 deposit address after CHARACTERISTIC type.
+
+    Common CANape layout (comments stripped by tokenizer)::
+
+        Name  \"long\"  VALUE  0xA03CA651  Record_UBYTE  …
+
+    Classic ASAP2 often has conversion + limits before the address::
+
+        Name  \"long\"  VALUE  CmX  0  100  0x20001000  Deposit_…
+    """
+    for i, tok in enumerate(block):
+        if tok.upper() not in _CHAR_TYPES:
+            continue
+        # Immediate address after type (CANape ECU Address field).
+        if i + 1 < len(block) and _is_int_token(block[i + 1]):
+            try:
+                return int(_parse_number(block[i + 1]))
+            except (ValueError, TypeError):
+                return None
+        # type, conversion, lower, upper, address
+        if (
+            i + 4 < len(block)
+            and _is_int_token(block[i + 2])
+            and _is_int_token(block[i + 3])
+            and _is_int_token(block[i + 4])
+        ):
+            try:
+                return int(_parse_number(block[i + 4]))
+            except (ValueError, TypeError):
+                return None
+        return None
+    return None
+
+
 def resolve_address_in_block(
     block: list[str],
     *,
     link_map: dict[str, tuple[int, int]],
     memory_segments: dict[str, tuple[int, int]],
     symbol_name: str = "",
+    characteristic: bool = False,
 ) -> ResolvedAddress:
     """Resolve address for one MEASUREMENT / CHARACTERISTIC token block."""
     address = 0
@@ -203,6 +253,13 @@ def resolve_address_in_block(
                         break
             address = base + offset
             source = "memory_segment"
+
+    # 5) CHARACTERISTIC positional deposit address (CANape / classic ASAP2)
+    if address == 0 and characteristic:
+        pos = characteristic_positional_address(block)
+        if pos is not None and pos != 0:
+            address = pos
+            source = "characteristic_positional"
 
     return ResolvedAddress(
         address=address,

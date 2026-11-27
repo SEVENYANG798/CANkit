@@ -1,0 +1,103 @@
+ASAP2_VERSION 1 60
+/begin PROJECT P ""
+  /begin MODULE M ""
+    /* IF_DATA enum noise — must not drive BYTE_ORDER detection */
+    enum {
+      "BYTE_ORDER_MSB_LAST" = 0,
+      "BYTE_ORDER_MSB_FIRST" = 1
+    };
+    /begin MOD_COMMON ""
+      BYTE_ORDER MSB_LAST
+    /end MOD_COMMON
+
+    /begin COMPU_METHOD CmU8 "" IDENTICAL "%3.0" ""
+    /end COMPU_METHOD
+    /begin COMPU_METHOD LPSS_CM_single "" IDENTICAL "%6.3" ""
+    /end COMPU_METHOD
+    /* Bogus layout-named method some exports also list — must not win over real CM */
+    /begin COMPU_METHOD Scalar_FLOAT32_IEEE "" IDENTICAL "%6.3" ""
+    /end COMPU_METHOD
+
+    /begin CHARACTERISTIC
+      PosValue " "
+      VALUE
+      0xA03CA651
+      Record_UBYTE
+      0
+      CmU8
+      0
+      255
+    /end CHARACTERISTIC
+
+    /begin CHARACTERISTIC
+      PosBlk " "
+      VAL_BLK
+      0x8026E706
+      Record_UBYTE
+      0
+      CmU8
+      0
+      255
+      MATRIX_DIM 3 1
+    /end CHARACTERISTIC
+
+    /begin CHARACTERISTIC
+      PosFloat " "
+      VALUE
+      0xA036F570
+      Scalar_FLOAT32_IEEE
+      0
+      LPSS_CM_single
+      -3.4E+38
+      3.4E+38
+    /end CHARACTERISTIC
+
+    /begin CHARACTERISTIC
+      PosCurve " "
+      CURVE
+      0x3412E580
+      Record_FLOAT32_IEEE
+      0
+      LPSS_CM_single
+      -3.4E+38
+      3.4E+38
+      /begin AXIS_DESCR
+        COM_AXIS
+        NO_INPUT_QUANTITY
+        LPSS_CM_single
+        5
+        -3.4E+38
+        3.4E+38
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+
+    /begin CHARACTERISTIC
+      PosMap " "
+      MAP
+      0x3412EB48
+      Record_FLOAT32_IEEE
+      0
+      LPSS_CM_single
+      -3.4E+38
+      3.4E+38
+      /begin AXIS_DESCR
+        COM_AXIS
+        NO_INPUT_QUANTITY
+        LPSS_CM_single
+        2
+        -3.4E+38
+        3.4E+38
+      /end AXIS_DESCR
+      /begin AXIS_DESCR
+        COM_AXIS
+        NO_INPUT_QUANTITY
+        LPSS_CM_single
+        3
+        -3.4E+38
+        3.4E+38
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+
+

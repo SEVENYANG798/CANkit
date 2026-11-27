@@ -17,6 +17,7 @@ HELP_HTML = """
 <li><b>Project</b>：Open / Save / Save as。</li>
 <li><b>XCP Viewer</b>：符号列表与 Polling / DAQ 观测；左侧 <b>A2L / ELF</b> 菜单可 Load、Resolve、Update、Create。</li>
 <li><b>Diagnostic Console</b>：UDS over ISO-TP（会话、DID、安全访问、例程、刷写模板等）。</li>
+<li><b>Calibration Compare</b>：两套 A2L+HEX 按标定量名称对比；右键可将选中行复制到左或右，再 Save 导出已改 HEX。</li>
 <li>主界面为 <b>Trace</b>（离线日志 / 在线 Monitor / 发报文）；底部 Status 由 <b>CAN → Status</b> 显示/隐藏。</li>
 </ul>
 
@@ -82,13 +83,22 @@ RoutineControl（31）、Programming（34/36/37）、ECU Reset（11）、TesterP
 <li><b>TesterPresent</b>：周期性发 3E 00 保活。未开总线时会提示 Connect，完成后可继续操作。</li>
 </ul>
 
-<h3>8. 工程与日志</h3>
+<h3>8. Calibration Compare（标定对比）</h3>
 <ul>
-<li>默认工程在用户目录 <b>.xcp_pcan\\default.xcpp</b>（连接、安全、韧性、符号路径、观测列表等）。首次启动若尚文件不存在，会从安装包内的出厂 <b>default.xcpp</b> 复制一份，之后只改用户自己的副本。</li>
+<li>左右各可加载 <b>A2L + Intel HEX</b>（可拖拽）。只放一侧时自动加载查看该侧标定量；两侧都齐后点 <b>Compare</b> 对比。</li>
+<li>处理 CHARACTERISTIC：<b>VALUE</b> / <b>CURVE</b> / <b>MAP</b> 等；按名称对齐（兼容 <code>Foo</code> ↔ <code>_Foo</code>）。表类按数组显示与比较。</li>
+<li><b>Search</b>：按名称子串过滤；输入完整名则精确匹配。下拉可选命中项并跳转到对应行。</li>
+<li>表中可多选行，<b>Ctrl+C</b> / 右键 <b>Copy</b>；右键 <b>Copy to left</b> / <b>Copy to right</b> 写入目标侧地址。</li>
+<li>双击编辑 Left/Right value；左右各自的 <b>Save HEX…</b> 导出该侧标定值（值在 HEX；A2L 只描述地址/布局，地址更新用主界面 <b>Update A2L from ELF</b>）。不写 ECU。</li>
+</ul>
+
+<h3>9. 工程与日志</h3>
+<ul>
+<li>默认工程在用户目录 <b>.xcp_pcan\\default.xcpp</b>（连接、安全、韧性、符号路径、观测列表等）。首次启动若该文件不存在，会从安装包内的出厂 <b>default.xcpp</b> 复制一份，之后只改用户自己的副本。</li>
 <li><b>CAN → Status</b> 显示/隐藏操作状态与提示；Filter：All / App / XCP / CAN / Errors。<b>Verbose</b> 打开 CAN/XCP DEBUG。</li>
 </ul>
 
-<h3>9. 运行环境</h3>
+<h3>10. 运行环境</h3>
 <p>运行机需已安装 PCAN 驱动或 Vector XL Driver；使用独立 EXE 时不需要 Python。</p>
 """
 

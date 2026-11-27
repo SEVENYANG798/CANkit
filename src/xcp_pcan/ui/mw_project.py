@@ -15,6 +15,7 @@ from xcp_pcan.project import (
     save_project,
 )
 from xcp_pcan.symbols.symbol_lists import load_symbol_list_dir
+from xcp_pcan.ui.cal_compare_dialog import CalCompareDialog
 from xcp_pcan.ui.diag_console_dialog import DiagConsoleDialog
 from xcp_pcan.ui.help_dialog import HelpDialog
 from xcp_pcan.ui.window_util import raise_window
@@ -237,6 +238,11 @@ class ProjectMixin:
                 lambda: self._connect(keep_front=self._diag_console)
             )
         raise_window(self._diag_console)
+
+    def _open_cal_compare(self) -> None:
+        if self._cal_compare is None:
+            self._cal_compare = CalCompareDialog(self._settings, self)
+        raise_window(self._cal_compare)
 
     def _show_help(self) -> None:
         if self._help_dialog is None:

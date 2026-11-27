@@ -148,6 +148,7 @@ class MainWindow(ConnectMixin, SymbolToolsMixin, ProjectMixin, MeasureMixin, QMa
         self._trace_viewer = None
         self._xcp_viewer = None
         self._diag_console = None
+        self._cal_compare = None
         self._help_dialog = None
 
         self._build_ui()
@@ -250,6 +251,12 @@ class MainWindow(ConnectMixin, SymbolToolsMixin, ProjectMixin, MeasureMixin, QMa
         )
         self._act_diag.triggered.connect(self._open_diag_console)
         toolbar.addAction(self._act_diag)
+        self._act_cal_compare = QAction("Calibration Compare", self)
+        self._act_cal_compare.setToolTip(
+            "Compare two A2L+HEX sets by name; right-click to copy values left/right, then Save HEX."
+        )
+        self._act_cal_compare.triggered.connect(self._open_cal_compare)
+        toolbar.addAction(self._act_cal_compare)
         help_menu = QMenu(self)
         act_help = QAction("Help", self)
         act_help.setToolTip("Features and how to use this tool")
@@ -633,6 +640,7 @@ class MainWindow(ConnectMixin, SymbolToolsMixin, ProjectMixin, MeasureMixin, QMa
         for attr in (
             "_xcp_viewer",
             "_diag_console",
+            "_cal_compare",
             "_help_dialog",
             "_poll_chart",
             "_daq_chart",

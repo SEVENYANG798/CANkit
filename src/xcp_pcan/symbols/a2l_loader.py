@@ -231,14 +231,41 @@ def _parse_symbol_block(
         link_map=link_map or {},
         memory_segments=memory_segments or {},
         symbol_name=name,
+        characteristic=(kind == SymbolKind.CHARACTERISTIC),
     )
     size = datatype_size(datatype)
+    dims: tuple[int, ...] = ()
     size_tok = _keyword_value(block, "ARRAY_SIZE")
     if size_tok is not None:
         try:
-            size = int(_parse_number(size_tok)) * datatype_size(datatype)
+            n = int(_parse_number(size_tok))
+            dims = (n,)
+            size = n * datatype_size(datatype)
         except (ValueError, TypeError):
             pass
+    # MATRIX_DIM n m … → element count = product (VAL_BLK / maps when present).
+    matrix_dims = _matrix_dim_lengths(block)
+    if matrix_dims:
+        dims = tuple(matrix_dims)
+        prod = 1
+        for d in dims:
+            prod *= max(1, d)
+        size = prod * datatype_size(datatype)
+    # CURVE/MAP: MaxAxisPoints from each AXIS_DESCR (COM_AXIS → value table shape).
+    if kind == SymbolKind.CHARACTERISTIC and char_type in {
+        "CURVE",
+        "MAP",
+        "CUBOID",
+        "CUBE_4",
+        "CUBE_5",
+    }:
+        axis_dims = _axis_descr_point_counts(block)
+        if axis_dims:
+            dims = tuple(axis_dims)
+            prod = 1
+            for d in dims:
+                prod *= max(1, d)
+            size = prod * datatype_size(datatype)
     unit = conversion.unit
     u = _keyword_value(block, "UNIT")
     if u:
@@ -256,20 +283,79 @@ def _parse_symbol_block(
         kind=kind,
         writable=writable,
         characteristic_type=char_type,
+        dims=dims,
         symbol_link=resolved.symbol_link,
         address_source=resolved.source,
     )
+
+
+def _matrix_dim_lengths(block: list[str]) -> list[int]:
+    for i, tok in enumerate(block):
+        if tok.upper() != "MATRIX_DIM":
+            continue
+        dims: list[int] = []
+        j = i + 1
+        while j < len(block):
+            try:
+                if not block[j].lower().startswith("0x") and "." not in block[j]:
+                    dims.append(int(_parse_number(block[j])))
+                else:
+                    break
+            except (ValueError, TypeError):
+                break
+            j += 1
+            if len(dims) >= 3:
+                break
+        return dims
+    return []
+
+
+def _axis_descr_point_counts(block: list[str]) -> list[int]:
+    """ASAP2 AXIS_DESCR: AxisType, InputQuantity, Conversion, MaxAxisPoints, …"""
+    counts: list[int] = []
+    i = 0
+    n = len(block)
+    while i + 1 < n:
+        if block[i] != "/begin" or block[i + 1].upper() != "AXIS_DESCR":
+            i += 1
+            continue
+        j = i + 2
+        inner: list[str] = []
+        while j + 1 < n:
+            if block[j] == "/end" and block[j + 1].upper() == "AXIS_DESCR":
+                break
+            inner.append(block[j])
+            j += 1
+        # Standard field order → MaxAxisPoints at index 3.
+        if len(inner) >= 4:
+            tok = inner[3]
+            try:
+                if tok.lower().startswith("0x") or (
+                    tok.lstrip("-").isdigit() and "." not in tok
+                ):
+                    counts.append(int(_parse_number(tok)))
+            except (ValueError, TypeError):
+                pass
+        i = j + 2
+    return counts
+
+
+def _is_record_layout_token(token: str) -> bool:
+    key = token.upper().replace("-", "_")
+    return key.startswith(("RECORD_", "SCALAR_", "FNC_", "TAB_"))
 
 
 def _characteristic_conversion_name(block: list[str], methods: dict[str, Conversion]) -> str:
     ckw = _keyword_value(block, "CONVERSION")
     if ckw:
         return ckw
+    # Prefer real COMPU_METHOD names; skip deposit/layout tokens that may also
+    # appear as bogus COMPU_METHOD ids in some ASAP2 exports.
     for tok in block[2:]:
-        if tok in methods:
+        if tok in methods and not _is_record_layout_token(tok):
             return tok
     # Classic ASAP2: Type then Conversion name before limits/address.
-    if len(block) > 3 and not _looks_like_number(block[3]):
+    if len(block) > 3 and not _looks_like_number(block[3]) and not _is_record_layout_token(block[3]):
         return block[3]
     return "NO_COMPU_METHOD"
 
@@ -286,11 +372,53 @@ def _characteristic_datatype(block: list[str]):
 
 
 def _datatype_from_record_layout(token: str):
-    """Map RECORD_LAYOUT names like Record_UBYTE / Record_BOOLEAN → DataType."""
+    """Map RECORD_LAYOUT / Scalar_* / FNC_* names → DataType."""
     key = token.upper().replace("-", "_")
-    if not key.startswith("RECORD_"):
+    prefix = ""
+    for p in ("RECORD_", "SCALAR_", "FNC_"):
+        if key.startswith(p):
+            prefix = p
+            break
+    if not prefix:
         return None
-    suffix = key[len("RECORD_") :]
+    suffix = key[len(prefix) :]
+    # e.g. Scalar_FLOAT32_IEEE, Record_UBYTE, FNC_Values_UWORD
+    for tip in (
+        "FLOAT64_IEEE",
+        "FLOAT32_IEEE",
+        "FLOAT64",
+        "FLOAT32",
+        "A_UINT64",
+        "A_INT64",
+        "ULONG",
+        "SLONG",
+        "UWORD",
+        "SWORD",
+        "UBYTE",
+        "SBYTE",
+        "UINT32",
+        "INT32",
+        "UINT16",
+        "INT16",
+        "UINT8",
+        "INT8",
+        "BOOLEAN",
+        "BOOL",
+    ):
+        if tip in suffix or suffix.endswith(tip) or suffix == tip:
+            aliases = {
+                "BOOLEAN": "UBYTE",
+                "BOOL": "UBYTE",
+                "UINT8": "UBYTE",
+                "INT8": "SBYTE",
+                "UINT16": "UWORD",
+                "INT16": "SWORD",
+                "UINT32": "ULONG",
+                "INT32": "SLONG",
+                "FLOAT32": "FLOAT32_IEEE",
+                "FLOAT64": "FLOAT64_IEEE",
+            }
+            return parse_datatype(aliases.get(tip, tip))
     aliases = {
         "BOOLEAN": "UBYTE",
         "BOOL": "UBYTE",
@@ -403,6 +531,7 @@ def load_a2l(
     path: str | Path,
     *,
     on_progress: ProgressCallback | None = None,
+    use_cache: bool = True,
 ) -> SymbolStore:
     """Load MEASUREMENT / CHARACTERISTIC symbols from an ASAP2 A2L file.
 
@@ -411,7 +540,19 @@ def load_a2l(
     REF_MEMORY_SEGMENT(+OFFSET). Remaining zeros can be filled later via
     ``overlay_elf_addresses`` / an ELF file.
     """
+    from xcp_pcan.symbols import elf_cache
+
     path = Path(path)
+    if use_cache:
+        cached = elf_cache.try_load(path, kind="a2l")
+        if cached is not None:
+            _report(
+                on_progress,
+                f"Loaded {path.name} from cache ({len(cached.variables)} symbols)",
+                1.0,
+            )
+            return cached
+
     _report(on_progress, f"Reading {path.name}…", 0.02)
     text = path.read_text(encoding="utf-8", errors="replace")
     _yield_gil()
@@ -488,10 +629,13 @@ def load_a2l(
         transport=transport if transport.any_set() else None,
     )
     missing = unresolved_address_count(store)
+    if use_cache:
+        elf_cache.save(path, store, kind="a2l")
     _report(
         on_progress,
         f"Done — {len(variables)} symbols"
-        + (f", {missing} without address" if missing else ""),
+        + (f", {missing} without address" if missing else "")
+        + (" (cached)" if use_cache else ""),
         1.0,
     )
     return store
