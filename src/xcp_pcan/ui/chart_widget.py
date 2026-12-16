@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QWheelEvent
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import QWidget
 
 from xcp_pcan.ui.trace_buffer import TraceBuffer
@@ -29,6 +31,45 @@ _ZOOM_STEP = 1.15
 _SNAP_PX = 14.0  # pixel radius to snap onto a sample
 
 
+def decimate_minmax(
+    xs: list[float], ys: list[float], budget: int
+) -> tuple[list[float], list[float]]:
+    """Keep first/last and each bucket's min and max so peaks survive on screen."""
+    n = len(xs)
+    if budget < 4 or n <= budget:
+        return xs, ys
+    buckets = max(1, budget // 2)
+    step = n / buckets
+    ox: list[float] = [xs[0]]
+    oy: list[float] = [ys[0]]
+    for b in range(buckets):
+        i0 = int(b * step)
+        i1 = n if b == buckets - 1 else min(n, int((b + 1) * step))
+        if i1 <= i0:
+            continue
+        mn = mx = i0
+        ymn = ymx = ys[i0]
+        for i in range(i0 + 1, i1):
+            y = ys[i]
+            if y < ymn:
+                ymn = y
+                mn = i
+            if y > ymx:
+                ymx = y
+                mx = i
+        if mn > mx:
+            mn, mx = mx, mn
+        for i in (mn, mx):
+            if ox[-1] == xs[i] and oy[-1] == ys[i]:
+                continue
+            ox.append(xs[i])
+            oy.append(ys[i])
+    if ox[-1] != xs[-1] or oy[-1] != ys[-1]:
+        ox.append(xs[-1])
+        oy.append(ys[-1])
+    return ox, oy
+
+
 class StripChartWidget(QWidget):
     def __init__(self, buffer: TraceBuffer, parent=None) -> None:
         super().__init__(parent)
@@ -46,6 +87,8 @@ class StripChartWidget(QWidget):
         self._cursor_pos: QPointF | None = None  # widget coords; None = outside plot
         # When paused: paint from this snapshot so live appends cannot move the curves.
         self._frozen: list[tuple[str, list[float], list[float], QColor]] | None = None
+        self._paint_cache: list[tuple[str, list[float], list[float], QColor]] | None = None
+        self._paint_cache_t = 0.0
         self.setMinimumHeight(280)
         self.setBackgroundRole(self.backgroundRole())
         self.setAutoFillBackground(True)
@@ -56,6 +99,7 @@ class StripChartWidget(QWidget):
 
     def set_visible_series(self, names: set[str]) -> None:
         self._visible = set(names)
+        self._paint_cache = None
         if self._frozen is not None:
             # Re-snapshot so show/hide while paused stays consistent with visibility.
             self._frozen = self._snapshot_series()
@@ -112,18 +156,28 @@ class StripChartWidget(QWidget):
         return self._color_map[name]
 
     def _snapshot_series(self) -> list[tuple[str, list[float], list[float], QColor]]:
+        # Two points per horizontal pixel keeps peaks; the buffer itself stays full.
+        budget = max(800, self.width() * 2)
         out: list[tuple[str, list[float], list[float], QColor]] = []
         for name in sorted(self._visible):
             xs, ys = self._buffer.relative_xy(name)
             if len(xs) < 1:
                 continue
-            out.append((name, list(xs), list(ys), self.color_for(name)))
+            xs, ys = decimate_minmax(xs, ys, budget)
+            out.append((name, xs, ys, self.color_for(name)))
         return out
 
     def _series_data(self) -> list[tuple[str, list[float], list[float], QColor]]:
         if self._frozen is not None:
             return self._frozen
-        return self._snapshot_series()
+        now = time.monotonic()
+        cached = self._paint_cache
+        if cached is not None and (now - self._paint_cache_t) < 0.09:
+            return cached
+        snap = self._snapshot_series()
+        self._paint_cache = snap
+        self._paint_cache_t = now
+        return snap
 
     def _plot_rect(self) -> QRectF:
         rect = self.rect().adjusted(8, 8, -8, -8)
@@ -427,11 +481,9 @@ class StripChartWidget(QWidget):
                 p = self._map_pt(xs[0], ys[0], plot)
                 painter.drawEllipse(p, 3, 3)
                 continue
-            for i in range(1, len(xs)):
-                painter.drawLine(
-                    self._map_pt(xs[i - 1], ys[i - 1], plot),
-                    self._map_pt(xs[i], ys[i], plot),
-                )
+            painter.drawPolyline(
+                QPolygonF([self._map_pt(x, y, plot) for x, y in zip(xs, ys, strict=True)])
+            )
         painter.setClipping(False)
 
         if self._cursor_pos is not None and plot.contains(self._cursor_pos):

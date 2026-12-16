@@ -273,8 +273,24 @@ class ConnectionPanel(QWidget):
             and fd_on
             and self.selected_backend() == HardwareBackend.PCAN
         )
-        self.edt_tx.setEnabled(not connected)
-        self.edt_rx.setEnabled(not connected)
+        # XCP IDs are logical (not bus open params) — editable while linked so
+        # the user need not Disconnect just to retarget Master/Slave.
+        self.edt_tx.setEnabled(True)
+        self.edt_rx.setEnabled(True)
+        self.edt_tx.setToolTip(
+            "XCP master → slave CAN ID. "
+            "While the bus is open, closing this dialog applies the new IDs "
+            "(DAQ/Poll stop; next Start reconnects XCP)."
+            if connected
+            else "XCP master → slave CAN ID"
+        )
+        self.edt_rx.setToolTip(
+            "XCP slave → master CAN ID. "
+            "While the bus is open, closing this dialog applies the new IDs "
+            "(DAQ/Poll stop; next Start reconnects XCP)."
+            if connected
+            else "XCP slave → master CAN ID"
+        )
         for w in (
             self.spn_cto_retries,
             self.spn_cto_retry_delay,

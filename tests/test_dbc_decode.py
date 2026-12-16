@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from xcp_pcan.trace_log.dbc_decode import DbcDatabase
+from xcp_pcan.trace_log.dbc_decode import DbcDatabase, dbc_text_encoding
 from xcp_pcan.trace_log.types import TraceFrame
 
 _MIN_DBC = """\
@@ -107,3 +107,35 @@ def test_dbc_decode_signals(tmp_path: Path):
     assert len(samples) == 2
     assert abs(float(samples[0].numeric) - 10.0) < 1e-6
     assert abs(float(samples[1].numeric) - 20.0) < 1e-6
+
+
+def test_gbk_choice_text_is_not_mojibake(tmp_path: Path):
+    """Chinese VAL_ text in a GBK DBC must stay Chinese, not Latin-1 garbage."""
+    body = """\
+VERSION ""
+
+NS_ :
+	VAL_
+
+BS_:
+
+BU_: ECU
+
+BO_ 256 Msg: 8 ECU
+ SG_ Sound : 0|8@1+ (1,0) [0|255] "" ECU
+
+CM_ SG_ 256 Sound "扬声器提示音请求";
+VAL_ 256 Sound 0 "NOSound:无操作，无声音提示" 1 "Reserved";
+"""
+    path = tmp_path / "zh.dbc"
+    raw = body.encode("gbk")
+    path.write_bytes(raw)
+    assert dbc_text_encoding(raw) == "gb18030"
+    dbc = DbcDatabase(path)
+    frame = TraceFrame(index=0, timestamp=0.0, arbitration_id=256, data=bytes(8))
+    decoded = dbc.decode(frame)
+    assert decoded is not None
+    sig = decoded.signals[0]
+    assert sig.value == "NOSound:无操作，无声音提示"
+    assert sig.comment == "扬声器提示音请求"
+    assert "Î" not in str(sig.value)

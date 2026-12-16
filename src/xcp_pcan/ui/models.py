@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import datetime
+
 from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QBrush, QColor, QFont
 
 from xcp_pcan.symbols.types import Variable
 from xcp_pcan.xcp.poller import PollSample
+
+_PHYS_FONT = QFont()
+_PHYS_FONT.setBold(True)
+_GROUP_BG = QBrush(QColor("#e8eef5"))
 
 
 class SymbolTableModel(QAbstractTableModel):
@@ -83,6 +89,7 @@ class WatchTableModel(QAbstractItemModel):
         self._vars: list[Variable] = []
         self._tag_by_name: dict[str, str] = {}
         self._samples: dict[str, PollSample] = {}
+        self._cells: dict[str, dict[int, str]] = {}
         self._root = _WatchNode()
         self._var_nodes: dict[str, _WatchNode] = {}
 
@@ -147,6 +154,7 @@ class WatchTableModel(QAbstractItemModel):
         self._vars = [v for v in self._vars if v.name not in names]
         for name in names:
             self._samples.pop(name, None)
+            self._cells.pop(name, None)
             self._tag_by_name.pop(name, None)
         self._rebuild()
         self.endResetModel()
@@ -156,6 +164,7 @@ class WatchTableModel(QAbstractItemModel):
         self._vars.clear()
         self._tag_by_name.clear()
         self._samples.clear()
+        self._cells.clear()
         self._rebuild()
         self.endResetModel()
 
@@ -212,12 +221,14 @@ class WatchTableModel(QAbstractItemModel):
         self._vars = new_vars
         self._tag_by_name = new_tags
         self._samples.clear()
+        self._cells.clear()
         self._rebuild()
         self.endResetModel()
         return updated, missing
 
     def update_sample(self, sample: PollSample) -> None:
         self._samples[sample.name] = sample
+        self._cells[sample.name] = _sample_cells(sample)
         node = self._var_nodes.get(sample.name)
         if node is None:
             return
@@ -291,20 +302,16 @@ class WatchTableModel(QAbstractItemModel):
                 count = len(node.children)
                 return f"{node.label}  ({count})"
             if role == Qt.ItemDataRole.FontRole and index.column() == 0:
-                font = QFont()
-                font.setBold(True)
-                return font
+                return _PHYS_FONT
             if role == Qt.ItemDataRole.BackgroundRole:
-                return QBrush(QColor("#e8eef5"))
+                return _GROUP_BG
             return None
         var = node.var
         if var is None:
             return None
         if role == Qt.ItemDataRole.FontRole and index.column() == 3:
             # Physical = live observed value — emphasize for scanning.
-            font = QFont()
-            font.setBold(True)
-            return font
+            return _PHYS_FONT
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         return self._var_text(var, index.column())
@@ -315,32 +322,29 @@ class WatchTableModel(QAbstractItemModel):
             return var.name
         if col == 1:
             return f"0x{var.address:08X}"
-        if col == 2:
-            if sample is None or not sample.raw:
-                return ""
-            return sample.raw.hex(" ").upper()
-        if col == 3:
-            if sample is None or sample.physical is None:
-                return ""
-            if isinstance(sample.physical, float):
-                return f"{sample.physical:.6g}"
-            return str(sample.physical)
+        cells = self._cells.get(var.name)
+        if cells is not None and col in cells:
+            return cells[col]
         if col == 4:
             return var.unit or (sample.unit if sample else "")
         if col == 5:
             return "yes" if var.writable else "no"
-        if col == 6:
-            if sample is None:
-                return ""
-            import datetime as _dt
-
-            wall = _dt.datetime.fromtimestamp(sample.timestamp).strftime("%H:%M:%S.%f")[:-3]
-            if sample.ecu_timestamp is not None:
-                return f"{wall} (ecu={sample.ecu_timestamp})"
-            return wall
-        if col == 7:
-            return sample.error if sample else ""
         return None
+
+
+def _sample_cells(sample: PollSample) -> dict[int, str]:
+    """Format once per sample; the view asks data() many times per paint."""
+    raw = sample.raw.hex(" ").upper() if sample.raw else ""
+    if sample.physical is None:
+        phys = ""
+    elif isinstance(sample.physical, float):
+        phys = f"{sample.physical:.6g}"
+    else:
+        phys = str(sample.physical)
+    wall = datetime.datetime.fromtimestamp(sample.timestamp).strftime("%H:%M:%S.%f")[:-3]
+    if sample.ecu_timestamp is not None:
+        wall = f"{wall} (ecu={sample.ecu_timestamp})"
+    return {2: raw, 3: phys, 6: wall, 7: sample.error or ""}
 
     def _rebuild(self) -> None:
         root = _WatchNode()

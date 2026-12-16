@@ -24,7 +24,6 @@ from xcp_pcan.ui.app_log import LogCategory
 from xcp_pcan.ui.chart_window import CurveChartDialog
 from xcp_pcan.ui.connection_panel import parse_can_id
 from xcp_pcan.ui.models import WatchTableModel
-from xcp_pcan.ui.trace_buffer import TraceBuffer
 from xcp_pcan.ui.window_util import raise_window
 from xcp_pcan.ui.write_dialog import WriteValueDialog
 from xcp_pcan.xcp.poller import PollSample
@@ -294,26 +293,6 @@ class MeasureMixin:
                     picked.append(var.name)
         return picked
 
-    def _record_sample(
-        self,
-        buffer: TraceBuffer,
-        sample: PollSample,
-        *,
-        allowed: set[str],
-        chart: CurveChartDialog | None,
-    ) -> None:
-        # Default: no curve buffer. Only record while Graphic is open for selected names.
-        if not allowed or chart is None or not chart.isVisible():
-            return
-        if sample.name not in allowed:
-            return
-        if sample.error or sample.physical is None:
-            return
-        if isinstance(sample.physical, (int, float)):
-            buffer.append(
-                sample.name, sample.timestamp, float(sample.physical), unit=sample.unit or ""
-            )
-
     def _open_poll_chart(self) -> None:
         self._open_watch_graphic(daq=False)
 
@@ -335,6 +314,8 @@ class MeasureMixin:
         if daq:
             before = set(self._daq_plot_names)
             self._daq_plot_names |= set(names)
+            self._daq_plot_snapshot = frozenset(self._daq_plot_names)
+            self._daq_record = True
             chart = self._daq_chart
             if chart is None:
                 chart = CurveChartDialog(
@@ -350,6 +331,8 @@ class MeasureMixin:
         else:
             before = set(self._poll_plot_names)
             self._poll_plot_names |= set(names)
+            self._poll_plot_snapshot = frozenset(self._poll_plot_names)
+            self._poll_record = True
             chart = self._poll_chart
             if chart is None:
                 chart = CurveChartDialog(
@@ -719,27 +702,91 @@ class MeasureMixin:
 
     # --- Samples / log ---------------------------------------------------------
 
+    def _queue_poll_sample(self, sample: object) -> None:
+        """Poll thread: keep the latest value; record a curve point if Graphic is open."""
+        self._queue_measure_sample(sample, daq=False)
+
+    def _queue_daq_sample(self, sample: object) -> None:
+        """DAQ/RX thread: same as poll — do not post one Qt event per signal."""
+        self._queue_measure_sample(sample, daq=True)
+
+    def _queue_measure_sample(self, sample: object, *, daq: bool) -> None:
+        if not isinstance(sample, PollSample):
+            return
+        record = self._daq_record if daq else self._poll_record
+        names = self._daq_plot_snapshot if daq else self._poll_plot_snapshot
+        if (
+            record
+            and sample.name in names
+            and not sample.error
+            and isinstance(sample.physical, (int, float))
+        ):
+            buf = self._daq_traces if daq else self._poll_traces
+            buf.append(
+                sample.name,
+                sample.timestamp,
+                float(sample.physical),
+                unit=sample.unit or "",
+            )
+        latest = self._daq_latest if daq else self._poll_latest
+        with self._meas_lock:
+            latest[sample.name] = sample
+            pending = len(self._poll_latest) + len(self._daq_latest)
+        # First sample of a burst starts the GUI flush; later ones only overwrite.
+        if pending == 1:
+            self._bridge.kick_measure.emit()
+
+    @Slot()
+    def _ensure_meas_flush(self) -> None:
+        if not self._meas_flush.isActive():
+            self._meas_flush.start()
+
+    def _sync_plot_record_flags(self) -> None:
+        poll_open = (
+            self._poll_chart is not None
+            and self._poll_chart.isVisible()
+            and bool(self._poll_plot_names)
+        )
+        daq_open = (
+            self._daq_chart is not None
+            and self._daq_chart.isVisible()
+            and bool(self._daq_plot_names)
+        )
+        self._poll_record = poll_open
+        self._daq_record = daq_open
+
+    @Slot()
+    def _flush_measure_samples(self) -> None:
+        """GUI thread: paint each watched name at most once per tick."""
+        self._sync_plot_record_flags()
+        with self._meas_lock:
+            poll = self._poll_latest
+            daq = self._daq_latest
+            self._poll_latest = {}
+            self._daq_latest = {}
+        if not poll and not daq:
+            with self._meas_lock:
+                idle = not self._poll_latest and not self._daq_latest
+            if idle:
+                self._meas_flush.stop()
+            return
+        for sample in poll.values():
+            if isinstance(sample, PollSample):
+                self._poll_watch_model.update_sample(sample)
+        for sample in daq.values():
+            if isinstance(sample, PollSample):
+                self._daq_watch_model.update_sample(sample)
+
     @Slot(object)
     def _on_poll_sample(self, sample: object) -> None:
+        # Kept for the bridge; live traffic goes through _queue_poll_sample.
         if isinstance(sample, PollSample):
             self._poll_watch_model.update_sample(sample)
-            self._record_sample(
-                self._poll_traces,
-                sample,
-                allowed=self._poll_plot_names,
-                chart=self._poll_chart,
-            )
 
     @Slot(object)
     def _on_daq_sample(self, sample: object) -> None:
         if isinstance(sample, PollSample):
             self._daq_watch_model.update_sample(sample)
-            self._record_sample(
-                self._daq_traces,
-                sample,
-                allowed=self._daq_plot_names,
-                chart=self._daq_chart,
-            )
 
     @Slot(str)
     def _on_error(self, message: str) -> None:

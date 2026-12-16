@@ -139,7 +139,8 @@ class SymbolStore:
         """Filter symbols.
 
         - Empty query: all symbols
-        - Single token: substring match (case-insensitive)
+        - Single token: name substring (case-insensitive), and/or fuzzy address
+          when the token looks like hex (``0xFE``, ``fe04``, ``FE04FDBF``)
         - Multiple names (newline / comma / semicolon / whitespace separated):
           exact name match (case-insensitive), preserving paste order
         """
@@ -147,8 +148,7 @@ class SymbolStore:
         if not names:
             return list(self.variables)
         if len(names) == 1:
-            q = names[0].lower()
-            return [v for v in self.variables if q in v.name.lower()]
+            return _search_single_token(self.variables, names[0])
 
         by_lower = {v.name.lower(): v for v in self.variables}
         found: list[Variable] = []
@@ -179,6 +179,51 @@ class SymbolStore:
             if key not in known:
                 missing.append(name)
         return missing
+
+
+def _hex_addr_needle(token: str) -> tuple[str, bool] | None:
+    """Return ``(hex_digits_lower, require_addr_only)`` for address-like tokens.
+
+    ``0x`` / ``0X`` prefix ⇒ address-only search. Bare hex (len≥2) ⇒ also OK as
+    address needle; caller may still match names.
+    """
+    raw = (token or "").strip()
+    if not raw:
+        return None
+    addr_only = False
+    body = raw
+    if raw.lower().startswith("0x"):
+        addr_only = True
+        body = raw[2:]
+    if not body or any(c not in "0123456789abcdefABCDEF" for c in body):
+        return None
+    if not addr_only and len(body) < 2:
+        return None
+    return body.lower(), addr_only
+
+
+def _address_hex(var: Variable) -> str:
+    return f"{int(var.address) & 0xFFFFFFFF:x}"
+
+
+def _search_single_token(variables: list[Variable], token: str) -> list[Variable]:
+    q = token.lower()
+    needle = _hex_addr_needle(token)
+    out: list[Variable] = []
+    for var in variables:
+        name_hit = q in var.name.lower()
+        addr_hit = False
+        if needle is not None:
+            hx = _address_hex(var)
+            digs, _addr_only = needle
+            # Fuzzy: prefix (0xFE → fe…) or contained nibble run.
+            addr_hit = hx.startswith(digs) or digs in hx
+        if needle is not None and needle[1]:
+            if addr_hit:
+                out.append(var)
+        elif name_hit or addr_hit:
+            out.append(var)
+    return out
 
 
 def parse_symbol_name_list(text: str) -> list[str]:

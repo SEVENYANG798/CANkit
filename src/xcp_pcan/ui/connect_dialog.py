@@ -36,6 +36,12 @@ class ConnectDialog(QDialog):
 
         if bus_open:
             buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            close = buttons.button(QDialogButtonBox.StandardButton.Close)
+            if close is not None:
+                close.setToolTip(
+                    "Hardware/bitrate stay as opened. "
+                    "XCP Master/Slave ID changes are applied on Close."
+                )
             # Close maps to rejected on QDialogButtonBox.
             buttons.rejected.connect(self.accept)
         else:

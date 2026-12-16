@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from PySide6.QtCore import QByteArray, QObject, QSettings, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette, QTextCharFormat, QTextCursor
@@ -65,6 +66,8 @@ class _Bridge(QObject):
     log_line = Signal(str)
     log_entry = Signal(object)
     error = Signal(str)
+    # One queued kick per idle→busy edge so DAQ does not post an event per sample.
+    kick_measure = Signal()
 
 
 class MainWindow(ConnectMixin, SymbolToolsMixin, ProjectMixin, MeasureMixin, QMainWindow):
@@ -92,6 +95,7 @@ class MainWindow(ConnectMixin, SymbolToolsMixin, ProjectMixin, MeasureMixin, QMa
         self._bridge.log_line.connect(self._append_log)
         self._bridge.log_entry.connect(self._on_log_entry)
         self._bridge.error.connect(self._on_error)
+        self._bridge.kick_measure.connect(self._ensure_meas_flush)
 
         self._log_buffer = GuiLogBuffer(
             on_rebuild=self._rebuild_log_view,
@@ -104,14 +108,25 @@ class MainWindow(ConnectMixin, SymbolToolsMixin, ProjectMixin, MeasureMixin, QMa
         self._log_flush_timer.setInterval(80)
         self._log_flush_timer.timeout.connect(self._flush_log_lines)
 
+        self._meas_lock = threading.Lock()
+        self._poll_latest: dict[str, object] = {}
+        self._daq_latest: dict[str, object] = {}
+        self._poll_record = False
+        self._daq_record = False
+        self._poll_plot_snapshot: frozenset[str] = frozenset()
+        self._daq_plot_snapshot: frozenset[str] = frozenset()
+        self._meas_flush = QTimer(self)
+        self._meas_flush.setInterval(50)
+        self._meas_flush.timeout.connect(self._flush_measure_samples)
+
         self._poller = Poller(
             self._master,
-            on_sample=lambda s: self._bridge.sample.emit(s),
+            on_sample=self._queue_poll_sample,
             on_error=lambda m: self._bridge.error.emit(m),
         )
         self._daq = DaqEngine(
             self._master,
-            on_sample=lambda s: self._bridge.daq_sample.emit(s),
+            on_sample=self._queue_daq_sample,
             on_error=lambda m: self._bridge.error.emit(m),
         )
 

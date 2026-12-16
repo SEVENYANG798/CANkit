@@ -81,21 +81,62 @@ class ConnectMixin:
                 self.connection.hide()
                 if dlg.should_connect:
                     self._connect()
+                elif bus_open:
+                    # Bus stays open — apply XCP ID edits without reopening HW.
+                    self._apply_live_xcp_ids_from_panel()
             finally:
                 self._connect_dialog_open = False
 
         QTimer.singleShot(0, _show)
 
+    def _apply_live_xcp_ids_from_panel(self) -> None:
+        """Push Master/Slave IDs from the panel into the live XCP session config.
+
+        Does not reopen the CAN bus. Stops Poll/DAQ and drops the XCP session so
+        the next Start CONNECT uses the new IDs.
+        """
+        if not self._transport.is_open:
+            return
+        try:
+            conn = self.connection.collect_connection()
+            tx = parse_can_id(conn.master_can_id)
+            rx = parse_can_id(conn.slave_can_id)
+        except ValueError:
+            QMessageBox.warning(
+                self._connect_ui_parent(),
+                "Invalid XCP ID",
+                "Check Master TX / Slave RX (hex like 0x6AA).",
+            )
+            return
+        cfg = self._master.config
+        if cfg.master_can_id == tx and cfg.slave_can_id == rx:
+            return
+        if self._poller.is_running:
+            self._stop_poll()
+        if self._daq.is_running:
+            self._stop_daq()
+        self._master.mark_session_lost()
+        cfg.master_can_id = tx
+        cfg.slave_can_id = rx
+        self._set_link_ui(bus_open=True, xcp=False)
+        self._append_log(
+            f"XCP IDs updated while bus open — TX=0x{tx:X} RX=0x{rx:X} "
+            "(session cleared; Start poll/DAQ will CONNECT again)"
+        )
+        self.statusBar().showMessage(
+            f"XCP IDs → TX=0x{tx:X} RX=0x{rx:X} (Start will reconnect)", 5000
+        )
+
     def _rebuild_session_helpers(self) -> None:
         res = self.connection.collect_resilience()
         self._poller = Poller(
             self._master,
-            on_sample=lambda s: self._bridge.sample.emit(s),
+            on_sample=self._queue_poll_sample,
             on_error=lambda m: self._bridge.error.emit(m),
         )
         self._daq = DaqEngine(
             self._master,
-            on_sample=lambda s: self._bridge.daq_sample.emit(s),
+            on_sample=self._queue_daq_sample,
             on_error=lambda m: self._bridge.error.emit(m),
             dto_timeout_s=res.daq_dto_timeout_ms / 1000.0,
         )
@@ -265,27 +306,51 @@ class ConnectMixin:
     def _ensure_xcp_then(self, action) -> None:
         """Run ``action`` after XCP is up; Connect (bus) must already have succeeded."""
         if self._master.is_connected:
+            # Trust CONNECT flag. GET_STATUS probing was flaky (EV on CTO ID)
+            # and forced a reconnect before every Start even when the session
+            # was fine — CTO setup then looked OK but DAQ produced no DTOs.
             action()
             return
         if not self._transport.is_open:
             QMessageBox.information(
-                self,
+                self._connect_ui_parent(),
                 "Not connected",
                 "Open the CAN bus first (Connect).\n"
                 "XCP starts automatically when you Start poll / Start DAQ.",
             )
             return
         if self._connect_busy():
-            QMessageBox.information(self, "Busy", "A connect operation is already in progress.")
+            QMessageBox.information(
+                self._connect_ui_parent(),
+                "Busy",
+                "A connect operation is already in progress.",
+            )
             return
+        # First Start DAQ/Poll from XCP Viewer must not yank focus to MainWindow
+        # when the XCP CONNECT progress dialog closes.
+        front = getattr(self, "_xcp_viewer", None)
+        if front is None or not front.isVisible():
+            parent_fn = getattr(self, "_dialog_parent", None)
+            cand = parent_fn() if callable(parent_fn) else None
+            if cand is not None and cand is not self:
+                front = cand
+            else:
+                front = None
+        self._connect_keep_front = front
         self._pending_after_xcp = action
         self._connect_meta = {"kind": "xcp"}
         self._act_can_connect.setEnabled(False)
         self._act_can_disconnect.setEnabled(True)
         if self._trace_viewer is not None:
             self._trace_viewer.sync_toolbar_actions(bus_open=True, busy=True)
+        ui = self._connect_ui_parent()
         progress = make_progress_dialog(
-            self, title="XCP", label="XCP CONNECT…", cancel_text="Cancel", maximum=0
+            ui,
+            title="XCP",
+            label="XCP CONNECT…",
+            cancel_text="Cancel",
+            maximum=0,
+            tool_window=front is not None,
         )
         progress.canceled.connect(self._cancel_connect)
         self._connect_progress = progress
@@ -339,6 +404,30 @@ class ConnectMixin:
             f"XCP CONNECT OK — max_cto={max_cto} max_dto={max_dto} intel={intel} "
             f"resource=0x{int(resource):02X}"
         )
+        try:
+            st = self._master.get_status()
+            session = st[0] if st else 0
+            protect = st[1] if len(st) > 1 else 0
+            flags = []
+            if session & 0x20:
+                flags.append("DAQ_RUNNING")
+            if session & 0x40:
+                flags.append("RESUME")
+            flag_s = ",".join(flags) if flags else "idle"
+            self._append_log(
+                f"XCP GET_STATUS session=0x{session:02X} ({flag_s}) "
+                f"protect=0x{protect:02X}",
+                category=LogCategory.XCP,
+            )
+            if session & 0x20:
+                self._append_log(
+                    "Slave reports DAQ_RUNNING already set — if Raw stays empty, "
+                    "power-cycle the ECU then Start DAQ again (do not leave a prior "
+                    "DAQ session hung).",
+                    category=LogCategory.XCP,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("GET_STATUS after CONNECT failed: %s", exc)
         if self._master.unlocked_mask:
             self._append_log(
                 f"Auto-unlocked resources 0x{self._master.unlocked_mask:02X}",
@@ -353,7 +442,8 @@ class ConnectMixin:
                 pending()
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Post-XCP action failed")
-                QMessageBox.critical(self, "Failed", str(exc))
+                QMessageBox.critical(self._connect_ui_parent(), "Failed", str(exc))
+        self._restore_connect_front()
 
     @Slot(str)
     def _on_connect_failed(self, message: str) -> None:
@@ -370,8 +460,9 @@ class ConnectMixin:
                 logger.debug("close_listener failed", exc_info=True)
             self._set_link_ui(bus_open=True, xcp=False)
             self._append_log(f"ERROR XCP CONNECT: {message}")
-            QMessageBox.critical(self, "XCP connect failed", message)
+            QMessageBox.critical(self._connect_ui_parent(), "XCP connect failed", message)
             self.statusBar().showMessage("XCP connect failed (bus still open)")
+            self._restore_connect_front()
             return
         self._safe_shutdown_bus()
         self._set_link_ui(bus_open=False, xcp=False)
@@ -400,6 +491,7 @@ class ConnectMixin:
             self._set_link_ui(bus_open=True, xcp=False)
             self._append_log("XCP CONNECT cancelled")
             self.statusBar().showMessage("XCP CONNECT cancelled")
+            self._restore_connect_front()
             return
         self._safe_shutdown_bus()
         self._set_link_ui(bus_open=False, xcp=False)
@@ -518,7 +610,24 @@ class ConnectMixin:
         """Apply non-ID transport hints from A2L (bitrate / FD only).
 
         Master TX / Slave RX CAN IDs are never taken from A2L — always manual.
+        While the bus is open, skip baud/FD changes so UI does not diverge from
+        the live link (next Connect would otherwise use the wrong bitrate).
         """
+        if self._transport.is_open:
+            pending: list[str] = []
+            if hints.bitrate is not None:
+                pending.append(f"nom={hints.bitrate}")
+            if hints.fd is True:
+                pending.append("FD=on")
+            if hints.data_bitrate is not None:
+                pending.append(f"data={hints.data_bitrate}")
+            if pending:
+                self._append_log(
+                    "A2L bitrate/FD hints ignored while CAN bus is open ("
+                    + ", ".join(pending)
+                    + "). Disconnect → Connect to apply."
+                )
+            return
         applied = self.connection.apply_transport_hints(hints)
         if applied:
             self._append_log(

@@ -91,6 +91,59 @@ def test_parse_daq_resolution_info():
     assert info.timestamp_ticks == 0x0010
 
 
+def test_resolve_dto_timestamp_fixed_even_when_unchecked():
+    from xcp_pcan.xcp.daq import resolve_dto_timestamp
+
+    # size=2, TIMESTAMP_FIXED bit set
+    fixed = proto.DaqResolutionInfo(
+        granularity_odt_entry_size_daq=1,
+        max_odt_entry_size_daq=7,
+        granularity_odt_entry_size_stim=1,
+        max_odt_entry_size_stim=7,
+        timestamp_mode=0x0A,  # size=2 | fixed
+        timestamp_ticks=1,
+    )
+    assert resolve_dto_timestamp(fixed, want_timestamp=False) == (2, True)
+    assert resolve_dto_timestamp(fixed, want_timestamp=True) == (2, True)
+
+    optional = proto.DaqResolutionInfo(
+        granularity_odt_entry_size_daq=1,
+        max_odt_entry_size_daq=7,
+        granularity_odt_entry_size_stim=1,
+        max_odt_entry_size_stim=7,
+        timestamp_mode=0x02,  # size=2, not fixed
+        timestamp_ticks=1,
+    )
+    assert resolve_dto_timestamp(optional, want_timestamp=False) == (0, False)
+    assert resolve_dto_timestamp(optional, want_timestamp=True) == (2, True)
+
+
+def test_parse_start_stop_daq_list_first_pid():
+    assert proto.parse_start_stop_daq_list_response(proto.parse_response(bytes([0xFF, 0x04]))) == 4
+    assert proto.parse_start_stop_daq_list_response(proto.parse_response(bytes([0xFF]))) == 0
+
+
+def test_absolute_pid_map_uses_first_pid():
+    from xcp_pcan.xcp.daq import DaqEngine, DaqLayout, Odt, OdtEntry
+
+    layout = DaqLayout(
+        daq_list=0,
+        odts=[
+            Odt(number=0, entries=[OdtEntry(_var("a", 1), 1)]),
+            Odt(number=1, entries=[OdtEntry(_var("b", 1), 1)]),
+        ],
+        identification_field_type=0,
+        header_size=1,
+        max_payload=7,
+    )
+    eng = DaqEngine.__new__(DaqEngine)
+    eng._odt_by_pid = {}
+    eng._build_pid_map(layout, first_pid=0x10)
+    assert set(eng._odt_by_pid) == {0x10, 0x11}
+    assert eng._odt_by_pid[0x10].number == 0
+    assert eng._odt_by_pid[0x11].number == 1
+
+
 def test_classify_write_errors():
     locked = classify_xcp_error(XcpError(proto.ErrCode.ACCESS_LOCKED, "locked"))
     assert locked.kind == WriteFailureKind.LOCKED

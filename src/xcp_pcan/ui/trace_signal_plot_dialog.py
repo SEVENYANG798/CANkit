@@ -389,6 +389,7 @@ class TraceSignalPlotDialog(QDialog):
         frames: list[TraceFrame],
         settings: QSettings | None = None,
         parent: QWidget | None = None,
+        preset: list[tuple[int, str]] | None = None,
     ) -> None:
         super().__init__(parent)
         # Distinct from XCP Viewer watch "Graphic" (DAQ/Polling curves).
@@ -497,6 +498,8 @@ class TraceSignalPlotDialog(QDialog):
         self._replot_timer.setInterval(100)
         self._replot_timer.timeout.connect(self._replot)
 
+        if preset and self._apply_preset(preset):
+            return
         self._on_message_changed()
         self._update_sel_chips()
         if not self._frames:
@@ -513,6 +516,33 @@ class TraceSignalPlotDialog(QDialog):
                 f"Switch Message to add more. Click a Selected chip to remove. "
                 f"Hover plot for V/H snap cursor."
             )
+
+    def _apply_preset(self, pairs: list[tuple[int, str]]) -> bool:
+        """Check signals already selected in the trace table and plot them."""
+        lookup = {
+            (info.frame_id, info.signal): info
+            for infos in self._by_message.values()
+            for info in infos
+        }
+        for pair in pairs:
+            info = lookup.get(pair)
+            if info is None:
+                continue
+            self._selected[pair] = info
+            if len(self._selected) >= _MAX_SERIES:
+                break
+        if not self._selected:
+            return False
+        first = next(iter(self._selected.values()))
+        idx = self.cmb_msg.findData(first.message)
+        self.cmb_msg.blockSignals(True)
+        if idx >= 0:
+            self.cmb_msg.setCurrentIndex(idx)
+        self.cmb_msg.blockSignals(False)
+        self._on_message_changed()
+        self._update_sel_chips()
+        self._replot()
+        return True
 
     def _current_message(self) -> str | None:
         msg = self.cmb_msg.currentData()

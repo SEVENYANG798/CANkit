@@ -571,14 +571,16 @@ class CanBusTransport:
             frame = self._message_to_frame(msg)
             if frame is None:
                 continue
-            logger.debug(
-                "RX id=0x%X%s err=%s fd=%s data=%s",
-                frame.arbitration_id,
-                "x" if frame.is_extended_id else "",
-                frame.is_error,
-                frame.is_fd,
-                frame.data.hex(),
-            )
+            # hex() allocates on every frame; only pay that cost when debug is on.
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "RX id=0x%X%s err=%s fd=%s data=%s",
+                    frame.arbitration_id,
+                    "x" if frame.is_extended_id else "",
+                    frame.is_error,
+                    frame.is_fd,
+                    frame.data.hex(),
+                )
             self._notify_listeners(frame)
 
 

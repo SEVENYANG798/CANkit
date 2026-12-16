@@ -74,8 +74,14 @@ Write-Host ""
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     throw "GitHub CLI (gh) not found. Install it and run: gh auth login"
 }
-gh auth status 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) {
+# gh auth status writes to stderr even when logged in. With Stop, PowerShell
+# turns that into a terminating NativeCommandError before $LASTEXITCODE is checked.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+gh auth status 1>$null 2>$null
+$ghOk = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEap
+if (-not $ghOk) {
     throw "Not logged in to GitHub. Run: gh auth login"
 }
 
@@ -159,14 +165,23 @@ $releaseExists = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = $prevEap
 
 if (-not $releaseExists) {
+    $ErrorActionPreference = "Continue"
     gh release create $Tag $Exe $ShaFile --repo $Repo --title "CANkit $Version" --notes $Notes
-    if ($LASTEXITCODE -ne 0) { throw "gh release create failed, exit $LASTEXITCODE" }
+    $createRc = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($createRc -ne 0) { throw "gh release create failed, exit $createRc" }
 } else {
     Write-Host "Tag $Tag already exists; replacing assets." -ForegroundColor Yellow
+    $ErrorActionPreference = "Continue"
     gh release upload $Tag $Exe $ShaFile --repo $Repo --clobber
-    if ($LASTEXITCODE -ne 0) { throw "gh release upload failed, exit $LASTEXITCODE" }
+    $uploadRc = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($uploadRc -ne 0) { throw "gh release upload failed, exit $uploadRc" }
+    $ErrorActionPreference = "Continue"
     gh release edit $Tag --repo $Repo --title "CANkit $Version" --notes $Notes
-    if ($LASTEXITCODE -ne 0) { throw "gh release edit failed, exit $LASTEXITCODE" }
+    $editRc = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($editRc -ne 0) { throw "gh release edit failed, exit $editRc" }
 }
 
 # Ensure not left as Draft (interrupted uploads can stay draft).

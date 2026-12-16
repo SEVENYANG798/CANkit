@@ -69,7 +69,7 @@ HELP_HTML = """
 <ul>
 <li><b>Open</b>：离线 ASC / BLF / CSV。<b>Start Monitor</b>：在已 Connect 的总线上实时收发（不需要 XCP）。</li>
 <li>搜索框按 ID / 数据 / 名称 / 通道过滤；多个条件用 <code>&amp;</code>，如 <code>488&amp;486</code>（匹配任一）。表头 <b>ID▾</b> / <b>Dir▾</b> 可再筛；搜索框旁清空按钮可清过滤。</li>
-<li><b>Collapse by ID</b>：按 ID 折叠时间线。<b>Load DBC</b> 后选中帧可看信号解码；下方详情可开关。</li>
+<li><b>Collapse by ID</b>：按 ID 折叠时间线。<b>Load DBC</b> 后 Name 列出现 <b>[+]</b>，点击展开信号子行（物理值/单位/raw）；下方 Detail 也可看解码。</li>
 <li><b>Transmit</b>：右键 Add / Remove / Stop all；Cycle 勾选为周期发（Send↔Stop），不勾为单发（需先 Connect）。</li>
 </ul>
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -30,6 +31,8 @@ def _report(progress: ProgressCallback | None, message: str, fraction: float) ->
     from xcp_pcan.util.cancel import report_progress
 
     report_progress(progress, message, fraction)
+    # Release the GIL briefly so the Qt UI can paint progress / stay interactive.
+    time.sleep(0.002)
 
 
 def _datatype_from_size(size: int) -> DataType:
@@ -150,11 +153,11 @@ def load_elf(
                 continue
             for sym in section.iter_symbols():
                 sym_i += 1
-                if on_progress is not None and sym_i % 5000 == 0:
+                if on_progress is not None and sym_i % 2000 == 0:
                     _report(
                         on_progress,
                         f"Reading symbol tables… ({sym_i})",
-                        min(0.5, 0.15 + 0.001 * (sym_i // 5000)),
+                        min(0.5, 0.15 + 0.001 * (sym_i // 2000)),
                     )
                 name = sym.name
                 if not name or name.startswith("$"):

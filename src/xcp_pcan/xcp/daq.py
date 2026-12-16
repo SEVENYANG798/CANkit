@@ -98,6 +98,26 @@ def pack_variables(
     )
 
 
+def resolve_dto_timestamp(
+    reso: proto.DaqResolutionInfo | None,
+    *,
+    want_timestamp: bool,
+) -> tuple[int, bool]:
+    """Return ``(timestamp_size, set_TIMESTAMP_mode_bit)`` for DAQ setup/DTO parse.
+
+    ``TIMESTAMP_FIXED`` slaves always put ticks in the DTO; ignore them and
+    every ODT payload shifts — Raw/Physical stay empty or garbage.
+    """
+    if reso is None:
+        return 0, False
+    size = int(reso.timestamp_size)
+    if size <= 0:
+        return 0, False
+    if reso.timestamp_fixed or want_timestamp:
+        return size, True
+    return 0, False
+
+
 def parse_dto_header(
     data: bytes,
     *,
@@ -183,6 +203,7 @@ class DaqEngine:
         self._resolution: proto.DaqResolutionInfo | None = None
         self._run_config: DaqRunConfig | None = None
         self._last_dto_mono = 0.0
+        self._dto_log_left = 0
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
         self._rebuild_lock = threading.Lock()
@@ -268,37 +289,53 @@ class DaqEngine:
         info = self._master.get_daq_processor_info()
         self._info = info
         logger.info(
-            "DAQ processor: max_daq=%s max_event=%s id_type=%s",
+            "DAQ processor: props=0x%02X max_daq=%s max_event=%s min_daq=%s id_type=%s",
+            info.properties,
             info.max_daq,
             info.max_event_channel,
+            info.min_daq,
             info.identification_field_type,
         )
+        if info.max_daq == 0 and info.min_daq == 0:
+            logger.warning(
+                "Slave reports max_daq=0 (fully dynamic) — proceeding with ALLOC_DAQ"
+            )
 
+        # Only probe resolution when the UI asks for DTO timestamps. Unconditionally
+        # calling GET_DAQ_RESOLUTION_INFO / forcing TIMESTAMP_FIXED broke DAQ on
+        # some slaves (CTO setup OK, no DTOs → empty Raw/Physical).
         ts_size = 0
         mode = proto.DAQ_LIST_MODE_DEFAULT
         if cfg.timestamp:
             try:
                 reso = self._master.get_daq_resolution_info()
                 self._resolution = reso
-                ts_size = reso.timestamp_size
-                if ts_size <= 0:
+                ts_size, use_ts_mode = resolve_dto_timestamp(
+                    reso, want_timestamp=True
+                )
+                if use_ts_mode:
+                    mode |= proto.DAQ_LIST_MODE_TIMESTAMP
+                    logger.info(
+                        "DAQ timestamp enabled: size=%s ticks=%s fixed=%s",
+                        ts_size,
+                        reso.timestamp_ticks,
+                        reso.timestamp_fixed,
+                    )
+                else:
                     logger.warning(
                         "DTO timestamp requested but slave reports size=0 — continuing without"
                     )
                     ts_size = 0
-                else:
-                    mode |= proto.DAQ_LIST_MODE_TIMESTAMP
-                    logger.info(
-                        "DAQ timestamp enabled: size=%s ticks=%s",
-                        ts_size,
-                        reso.timestamp_ticks,
-                    )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("GET_DAQ_RESOLUTION_INFO failed: %s — no DTO timestamp", exc)
+                logger.warning(
+                    "GET_DAQ_RESOLUTION_INFO failed: %s — no DTO timestamp", exc
+                )
                 if self._on_error:
                     self._on_error(f"DAQ timestamp unavailable: {exc}")
                 self._resolution = None
                 ts_size = 0
+        else:
+            self._resolution = None
 
         max_dto = 8
         if self._master.connect_info is not None and self._master.connect_info.max_dto:
@@ -315,11 +352,12 @@ class DaqEngine:
             identification_field_type=info.identification_field_type,
             timestamp_size=ts_size,
         )
-        layout.daq_list = cfg.daq_list
+        # Dynamic lists are numbered from MIN_DAQ after ALLOC_DAQ.
+        daq_list = int(info.min_daq)
+        layout.daq_list = daq_list
         self._layout = layout
-        self._build_pid_map(layout)
+        self._build_pid_map(layout, first_pid=0)
 
-        daq_list = cfg.daq_list
         self._master.free_daq()
         self._master.alloc_daq(1)
         self._master.alloc_odt(daq_list, len(layout.odts))
@@ -341,17 +379,25 @@ class DaqEngine:
             mode=mode,
             prescaler=max(1, cfg.prescaler),
         )
-        self._master.start_stop_daq_list(proto.SS_DAQ_SELECT, daq_list)
+        # SELECT first → FIRST_PID known before DTOs flow; then SYNCH start.
+        # (Direct SS_DAQ_START left some slaves answering no further CTOs.)
+        first_pid = self._master.start_stop_daq_list(proto.SS_DAQ_SELECT, daq_list)
+        if (layout.identification_field_type & 0x03) == 0:
+            self._build_pid_map(layout, first_pid=first_pid)
         self._master.set_dto_handler(self._on_dto)
+        self._dto_log_left = 3
         self._master.start_stop_synch(proto.SS_START_SELECTED)
+        # Arm DTO watchdog clock after START so the first silence window is fair.
+        self._last_dto_mono = time.monotonic()
         logger.info(
-            "DAQ started: list=%s odts=%s event=%s vars=%s id_type=%s ts=%s",
+            "DAQ started: list=%s odts=%s event=%s vars=%s id_type=%s ts=%s first_pid=%s",
             daq_list,
             len(layout.odts),
             cfg.event_channel,
             len(cfg.variables),
             layout.identification_field_type,
             ts_size,
+            first_pid,
         )
         return layout
 
@@ -362,7 +408,11 @@ class DaqEngine:
         self._running = False
         self._master.set_dto_handler(None)
         if self._on_error:
-            self._on_error("DAQ link lost — recovering session and rebuilding list…")
+            self._on_error(
+                "DAQ: no DTO on bus after START — check Event/Prescaler, "
+                "ECU app running (XCP events), or power-cycle ECU if session stuck; "
+                "recovering…"
+            )
         try:
             if self._master.config.reconnect_enabled:
                 self._master.recover_session()
@@ -389,10 +439,18 @@ class DaqEngine:
             self._start_watchdog()
             raise
 
-    def _build_pid_map(self, layout: DaqLayout) -> None:
+    def _build_pid_map(self, layout: DaqLayout, *, first_pid: int = 0) -> None:
+        """Map DTO PID → ODT.
+
+        Absolute identification (type 0): PID = FIRST_PID + relative ODT.
+        Relative types (1–3): PID is the relative ODT number.
+        """
         self._odt_by_pid.clear()
+        abs_pid = (layout.identification_field_type & 0x03) == 0
+        base = int(first_pid) & 0xFF if abs_pid else 0
         for odt in layout.odts:
-            self._odt_by_pid[odt.number & 0xFF] = odt
+            pid = (base + (odt.number & 0xFF)) & 0xFF
+            self._odt_by_pid[pid] = odt
 
     def _on_dto(self, frame: CanFrame) -> None:
         if self._layout is None or not frame.data:
@@ -406,13 +464,42 @@ class DaqEngine:
             timestamp_size=layout.timestamp_size,
         )
         if parsed is None:
+            logger.debug(
+                "DTO header skipped id_type=%s data=%s",
+                layout.identification_field_type,
+                frame.data[:8].hex(),
+            )
             return
         odt_num, payload_off, ecu_ts = parsed
         odt = self._odt_by_pid.get(odt_num & 0xFF)
         if odt is None:
+            if self._dto_log_left > 0:
+                self._dto_log_left -= 1
+                logger.warning(
+                    "DTO PID 0x%02X not in map (have %s) data=%s",
+                    odt_num & 0xFF,
+                    sorted(self._odt_by_pid),
+                    frame.data[:8].hex(),
+                )
+            else:
+                logger.debug(
+                    "DTO ODT 0x%02X not in map (have %s) data=%s",
+                    odt_num & 0xFF,
+                    sorted(self._odt_by_pid),
+                    frame.data[:8].hex(),
+                )
             return
 
         self._last_dto_mono = time.monotonic()
+        if self._dto_log_left > 0:
+            self._dto_log_left -= 1
+            logger.info(
+                "DTO ok pid=0x%02X len=%s entries=%s data=%s",
+                odt_num & 0xFF,
+                len(frame.data),
+                len(odt.entries),
+                frame.data[:8].hex(),
+            )
         payload = frame.data[payload_off:]
         offset = 0
         now = time.time()

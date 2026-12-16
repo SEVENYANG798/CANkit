@@ -163,6 +163,16 @@ class XcpMaster:
                 except queue.Empty:
                     continue
                 resp = proto.parse_response(frame.data)
+                # EV/SERV share the CTO ID but are asynchronous — never treat
+                # them as the answer to the command we just sent (breaks
+                # GET_STATUS probes and mid-DAQ CTOs).
+                if resp.pid in (proto.Pid.EV, proto.Pid.SERV):
+                    logger.debug(
+                        "CTO RX ignored async pid=0x%02X data=%s",
+                        resp.pid,
+                        frame.data.hex(),
+                    )
+                    continue
                 if resp.pid == proto.Pid.ERR and resp.error_code == proto.ErrCode.CMD_BUSY:
                     time.sleep(0.01)
                     continue
@@ -194,6 +204,9 @@ class XcpMaster:
             except Exception:
                 raise
         assert last_exc is not None
+        # Slave stopped answering — drop CONNECT flag so the next Start
+        # runs XCP CONNECT again instead of hammering a dead session.
+        self.mark_session_lost()
         raise last_exc
 
     def _expect_ok(self, resp: proto.XcpResponse, what: str) -> bytes:
@@ -656,15 +669,14 @@ class XcpMaster:
             "SET_DAQ_LIST_MODE",
         )
 
-    def start_stop_daq_list(self, mode: int, daq_list: int) -> None:
-        self._expect_ok(
-            self._transact(
-                proto.encode_start_stop_daq_list(
-                    mode, daq_list, little_endian=self._little_endian
-                )
-            ),
-            "START_STOP_DAQ_LIST",
+    def start_stop_daq_list(self, mode: int, daq_list: int) -> int:
+        """START/STOP/SELECT one DAQ list. Returns FIRST_PID from the RES."""
+        resp = self._transact(
+            proto.encode_start_stop_daq_list(
+                mode, daq_list, little_endian=self._little_endian
+            )
         )
+        return proto.parse_start_stop_daq_list_response(resp)
 
     def start_stop_synch(self, mode: int) -> None:
         self._expect_ok(
@@ -672,8 +684,35 @@ class XcpMaster:
             "START_STOP_SYNCH",
         )
 
+    def mark_session_lost(self) -> None:
+        """Clear local XCP session state without sending DISCONNECT."""
+        self._connected = False
+        self._connect_info = None
+        self._unlocked_mask = 0
+        self.set_dto_handler(None)
+
+    def session_alive(self) -> bool:
+        """True if CONNECT flag is set and slave still answers GET_STATUS."""
+        if not self._connected:
+            return False
+        if not self.transport.is_open:
+            self.mark_session_lost()
+            return False
+        try:
+            self.get_status()
+            return True
+        except Exception:  # noqa: BLE001
+            logger.info("XCP session probe failed — treating as disconnected")
+            self.mark_session_lost()
+            return False
+
     def close_listener(self) -> None:
         if self._listening:
             self.transport.remove_listener(self._on_frame)
             self._listening = False
-        self.set_dto_handler(None)
+        # Drop CONNECT flag so the next Start runs XCP CONNECT again, but do not
+        # clear a live DAQ DTO handler here — mark_session_lost() would race with
+        # an in-flight configure_and_start / watchdog rebuild.
+        self._connected = False
+        self._connect_info = None
+        self._unlocked_mask = 0

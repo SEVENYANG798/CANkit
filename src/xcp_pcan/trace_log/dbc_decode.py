@@ -17,6 +17,8 @@ class DecodedSignal:
     name: str
     value: Any
     unit: str = ""
+    raw: Any = None  # unscaled / choice-free raw when available
+    comment: str = ""
 
     def format_value(self) -> str:
         val = self.value
@@ -25,6 +27,13 @@ class DecodedSignal:
         else:
             text = str(val)
         return f"{text} {self.unit}".rstrip()
+
+    def format_raw(self) -> str:
+        if self.raw is None:
+            return ""
+        if isinstance(self.raw, float):
+            return f"{self.raw:.6g}"
+        return str(self.raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +65,28 @@ class SignalSample:
     text: str
 
 
+def dbc_text_encoding(raw: bytes) -> str:
+    """Pick a text encoding for a DBC.
+
+    Vector exports from Chinese toolchains are usually GB18030/GBK. Those
+    bytes are not valid UTF-8, and loading them as Latin-1 shows mojibake
+    in VAL_ / comments. Valid UTF-8 (including ASCII) stays UTF-8.
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
+        return "utf-8"
+    try:
+        raw.decode("gb18030")
+    except UnicodeDecodeError:
+        return "latin-1"
+    return "gb18030"
+
+
 class DbcDatabase:
     """Thin wrapper so the UI does not import cantools directly everywhere."""
 
@@ -63,7 +94,10 @@ class DbcDatabase:
         import cantools
 
         self.path = Path(path)
-        self._db = cantools.database.load_file(str(self.path))
+        raw = self.path.read_bytes()
+        self._db = cantools.database.load_file(
+            str(self.path), encoding=dbc_text_encoding(raw)
+        )
         self.message_count = len(self._db.messages)
         # Map both raw DBC frame_id and 29-bit arbitration id → message.
         self._by_id: dict[int, Any] = {}
@@ -113,7 +147,7 @@ class DbcDatabase:
         except KeyError:
             return None
         try:
-            raw = message.decode(frame.data, decode_choices=True, scaling=True)
+            scaled = message.decode(frame.data, decode_choices=True, scaling=True)
         except Exception as exc:  # noqa: BLE001 — show decode errors in UI
             return DecodedMessage(
                 name=message.name,
@@ -121,19 +155,42 @@ class DbcDatabase:
                 signals=(),
                 error=str(exc),
             )
+        raw_map: dict[str, Any] = {}
+        try:
+            raw_map = message.decode(frame.data, decode_choices=False, scaling=False)
+        except Exception:  # noqa: BLE001 — phys-only is still useful
+            raw_map = {}
         signals: list[DecodedSignal] = []
         by_name = {sig.name: sig for sig in message.signals}
-        for name, value in raw.items():
+        for name, value in scaled.items():
             unit = ""
+            comment = ""
             sig = by_name.get(name)
-            if sig is not None and sig.unit:
-                unit = str(sig.unit)
-            signals.append(DecodedSignal(name=name, value=value, unit=unit))
+            if sig is not None:
+                if sig.unit:
+                    unit = str(sig.unit)
+                comment = str(getattr(sig, "comment", None) or "")
+            signals.append(
+                DecodedSignal(
+                    name=name,
+                    value=value,
+                    unit=unit,
+                    raw=raw_map.get(name),
+                    comment=comment,
+                )
+            )
         return DecodedMessage(
             name=message.name,
             frame_id=frame.arbitration_id,
             signals=tuple(signals),
         )
+
+    def has_message(self, frame_id: int) -> bool:
+        try:
+            self._message_for(frame_id)
+            return True
+        except KeyError:
+            return False
 
     def format_detail(self, frame: TraceFrame) -> str | None:
         decoded = self.decode(frame)

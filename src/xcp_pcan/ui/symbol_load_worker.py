@@ -72,10 +72,18 @@ class SymbolLoadWorker(QThread):
                     if self.isInterruptionRequested():
                         raise SymbolLoadCancelled()
 
+            from_cache = False
+
+            def on_progress_tracked(msg: str, frac: float) -> None:
+                nonlocal from_cache
+                if "from cache" in msg:
+                    from_cache = True
+                on_progress(msg, frac)
+
             if self._mode == "overlay_elf":
                 if self._base_store is None:
                     raise RuntimeError("overlay_elf requires base_store")
-                elf = load_elf(path, on_progress=on_progress)
+                elf = load_elf(path, on_progress=on_progress_tracked)
                 if self.isInterruptionRequested():
                     raise SymbolLoadCancelled()
                 # Copy so the GUI thread can keep reading self._store safely.
@@ -90,32 +98,38 @@ class SymbolLoadWorker(QThread):
                     f"ELF overlay: resolved {n} address(es) from {path.name}; "
                     f"{missing} still at 0"
                 )
+                if from_cache:
+                    summary += " (from cache)"
                 if pending is not None:
                     self.progress.emit(pending[0], pending[1])
                 self.finished_ok.emit(merged, summary)
                 return
 
             if suffix in {".a2l"} or self._mode == "a2l":
-                store = load_a2l(path, on_progress=on_progress)
+                store = load_a2l(path, on_progress=on_progress_tracked)
             elif suffix in {".elf", ".out", ".axf"} or self._mode == "elf":
-                store = load_elf(path, on_progress=on_progress)
+                store = load_elf(path, on_progress=on_progress_tracked)
             else:
                 try:
-                    store = load_a2l(path, on_progress=on_progress)
+                    store = load_a2l(path, on_progress=on_progress_tracked)
                 except SymbolLoadCancelled:
                     raise
                 except Exception:
                     if self.isInterruptionRequested():
                         raise SymbolLoadCancelled()
-                    store = load_elf(path, on_progress=on_progress)
+                    store = load_elf(path, on_progress=on_progress_tracked)
 
             if self.isInterruptionRequested():
                 raise SymbolLoadCancelled()
 
             missing = unresolved_address_count(store)
             summary = f"Loaded {len(store.variables)} symbols from {path.name}"
-            if missing:
+            if from_cache:
+                summary += " (from cache)"
+            elif missing:
                 summary += f" ({missing} without address — load ELF to resolve SYMBOL_LINK)"
+            if missing and from_cache:
+                summary += f" ({missing} without address)"
             if pending is not None:
                 self.progress.emit(pending[0], pending[1])
             self.finished_ok.emit(store, summary)

@@ -547,6 +547,15 @@ def encode_start_stop_daq_list(
     return pad_can(bytes([Command.START_STOP_DAQ_LIST, mode & 0xFF]) + daq)
 
 
+def parse_start_stop_daq_list_response(resp: XcpResponse) -> int:
+    """Return FIRST_PID from START_STOP_DAQ_LIST RES (ASAM: payload = one byte)."""
+    if not resp.is_ok:
+        raise XcpError(resp.error_code or ErrCode.GENERIC, "START_STOP_DAQ_LIST failed")
+    if not resp.payload:
+        return 0
+    return int(resp.payload[0]) & 0xFF
+
+
 def encode_start_stop_synch(mode: int) -> bytes:
     """mode: 0=stop all, 1=start selected, 2=stop selected."""
     return pad_can(bytes([Command.START_STOP_SYNCH, mode & 0xFF]))

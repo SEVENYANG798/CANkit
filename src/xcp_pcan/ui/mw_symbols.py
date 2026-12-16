@@ -53,21 +53,31 @@ class SymbolToolsMixin:
         apply_transport: bool = True,
         mode: str = "replace",
         on_done=None,
+        interactive: bool = True,
     ) -> None:
         if self._symbol_load_busy():
             QMessageBox.information(self._dialog_parent(), "Busy", "A symbol file is already loading — please wait.")
             return
+        path = Path(path)
         self._load_cancelled = False
         self._load_apply_transport = apply_transport
         self._load_on_done = on_done
-        # Non-modal: allow editing connection / IDs while a large A2L loads.
-        progress = make_progress_dialog(self._dialog_parent(),
+        # Always load off the GUI thread (disk cache lives inside load_a2l/load_elf).
+        # interactive=False: soft progress (cache hits finish before the dialog shows).
+        self._load_interactive = interactive
+        name = path.name
+        progress = make_progress_dialog(
+            self._dialog_parent(),
             title="Symbol load",
-            label="Loading symbols…",
+            label=f"Loading {name}…",
             cancel_text="Cancel",
             maximum=100,
             tool_window=True,
         )
+        if not interactive:
+            # Cache hit (~50ms): no dialog flash. Real parse: dialog after 400ms.
+            progress.setMinimumDuration(400)
+            progress.hide()
         progress.canceled.connect(self._cancel_symbol_load)
         self._load_progress = progress
         self._act_load_symbols.setEnabled(False)
@@ -84,7 +94,7 @@ class SymbolToolsMixin:
         worker.cancelled.connect(self._on_symbol_load_cancelled)
         worker.finished.connect(self._on_symbol_load_thread_finished)
         self._load_worker = worker
-        self.statusBar().showMessage(f"Loading {Path(path).name}…")
+        self.statusBar().showMessage(f"Loading {name}…")
         worker.start()
 
     @Slot()
@@ -103,10 +113,15 @@ class SymbolToolsMixin:
     @Slot(str, float)
     def _on_symbol_load_progress(self, message: str, fraction: float) -> None:
         # Qt: setValue() after Cancel clears the canceled state — skip updates.
-        if self._load_cancelled or self._load_progress is None:
+        if self._load_cancelled:
+            return
+        pct = int(max(0.0, min(1.0, fraction)) * 100)
+        self.statusBar().showMessage(f"{message} ({pct}%)")
+        if self._load_progress is None:
             return
         self._load_progress.setLabelText(message)
-        self._load_progress.setValue(int(max(0.0, min(1.0, fraction)) * 100))
+        # setValue (not show) so MinimumDuration can suppress cache-hit flashes.
+        self._load_progress.setValue(pct)
 
     @Slot()
     def _on_symbol_load_cancelled(self) -> None:
@@ -137,6 +152,7 @@ class SymbolToolsMixin:
         on_done = self._load_on_done
         self._load_on_done = None
         apply_transport = self._load_apply_transport
+        interactive = bool(getattr(self, "_load_interactive", True))
         # Defer so the event loop can paint a responsive frame first.
         QTimer.singleShot(
             0,
@@ -146,6 +162,7 @@ class SymbolToolsMixin:
                 restoring=restoring,
                 on_done=on_done,
                 apply_transport=apply_transport,
+                interactive=interactive,
             ),
         )
 
@@ -157,8 +174,20 @@ class SymbolToolsMixin:
         restoring: bool,
         on_done,
         apply_transport: bool,
+        interactive: bool = True,
     ) -> None:
-        self._filter_symbols()
+        # Startup restore: keep store in memory but do not build the 4k-row
+        # symbol table on the GUI thread (that was the busy-cursor stutter).
+        if interactive:
+            self._symbols_view_pending = False
+            self._filter_symbols()
+        else:
+            self._symbols_view_pending = True
+            self._symbol_model.set_variables([])
+            n = len(self._store.variables)
+            self.symbols.set_filter_status(
+                f"{n} symbol(s) ready — open XCP Viewer to browse"
+            )
         # Project restore fills the watch itself and only needs the tags.
         if self._symbol_groups and load_mode == "replace" and not restoring:
             matched, missing = self._add_symbol_groups_to_watch()
@@ -174,12 +203,16 @@ class SymbolToolsMixin:
         )
         if apply_transport and self._store.transport is not None:
             self._apply_transport_hints(self._store.transport)
+        # Only raise XCP Viewer for user-triggered Load/Resolve — not startup restore.
+        if interactive and load_mode in ("replace", "overlay_elf"):
+            self._open_xcp_viewer()
         if callable(on_done):
             on_done()
             return
         missing = unresolved_address_count(self._store)
         if (
-            missing > 0
+            interactive
+            and missing > 0
             and load_mode == "replace"
             and Path(self._store.source_path).suffix.lower() == ".a2l"
         ):
@@ -216,6 +249,42 @@ class SymbolToolsMixin:
         )
         if path:
             self._start_symbol_load(path, apply_transport=True, mode="replace")
+
+    @Slot()
+    def _clear_loaded_symbols(self) -> None:
+        """Unload the in-memory A2L/ELF store and clear dependent watches."""
+        if self._symbol_load_busy():
+            QMessageBox.information(
+                self._dialog_parent(),
+                "Busy",
+                "A symbol file is still loading — cancel or wait, then unload.",
+            )
+            return
+        if not self._store.variables and not self._store.source_path:
+            QMessageBox.information(
+                self._dialog_parent(),
+                "No symbols",
+                "No A2L/ELF is loaded.",
+            )
+            return
+        name = Path(self._store.source_path).name if self._store.source_path else "symbols"
+        ans = QMessageBox.question(
+            self._dialog_parent(),
+            "Unload A2L/ELF",
+            f"Remove loaded file from memory?\n\n{name}\n\n"
+            "Polling / DAQ watch rows will also be cleared. "
+            "The file on disk is not deleted.",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._clear_poll_watch()
+        self._clear_daq_watch()
+        self._store = SymbolStore()
+        self._filter_symbols()
+        if self._symbol_groups:
+            self._set_list_status(0, [])
+        self._append_log(f"Unloaded symbols: {name}")
+        self.statusBar().showMessage(f"Unloaded {name}", 4000)
 
     @Slot()
     def _resolve_from_elf(self) -> None:

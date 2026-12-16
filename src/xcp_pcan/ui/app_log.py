@@ -211,8 +211,8 @@ def apply_verbose_levels(*, verbose: bool) -> None:
 
 
 def ensure_filter_capture(mode: LogFilterMode) -> None:
-    """When filtering to CAN/XCP, ensure those loggers emit DEBUG detail."""
-    if mode == LogFilterMode.CAN:
-        logging.getLogger("xcp_pcan.can").setLevel(logging.DEBUG)
-    elif mode == LogFilterMode.XCP:
-        logging.getLogger("xcp_pcan.xcp").setLevel(logging.DEBUG)
+    """Keep filter selection from forcing per-frame DEBUG (that freezes Status).
+
+    Frame-level CAN/XCP detail stays behind the Verbose checkbox only.
+    """
+    _ = mode

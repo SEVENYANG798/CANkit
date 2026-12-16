@@ -3,21 +3,19 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QByteArray,
-    QObject,
     QPoint,
     QPointF,
     QRectF,
     QSettings,
     Qt,
     QTimer,
-    Signal,
-    Slot,
 )
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -52,7 +50,6 @@ from xcp_pcan.can.transport import CanBusTransport
 from xcp_pcan.trace_log.dbc_decode import DbcDatabase
 from xcp_pcan.trace_log.types import TraceFrame
 from xcp_pcan.trace_log.writers import save_trace, sniff_save_format
-from xcp_pcan.ui.column_layout import apply_column_widths
 from xcp_pcan.ui.trace_signal_plot_dialog import TraceSignalPlotDialog
 from xcp_pcan.ui.trace_tx_panel import TraceTxPanel
 from xcp_pcan.ui.trace_viewer_model import TraceViewerModel
@@ -61,20 +58,10 @@ from xcp_pcan.ui.window_util import raise_window
 
 logger = logging.getLogger(__name__)
 
-# Fallback widths when no QHeaderView state is stored yet.
-_TRACE_WIDTHS_TIMELINE = (44, 72, 80, 40, 48, 56, 280, 160)
-_TRACE_WIDTHS_COLLAPSED = (44, 80, 40, 48, 56, 280, 72, 56, 160)
-
 
 def _fmt_id(arb: int) -> str:
     width = 8 if arb > 0x7FF else 3
     return f"0x{arb:0{width}X}"
-
-
-class _LiveBridge(QObject):
-    """Marshal CAN RX-thread frames onto the GUI thread."""
-
-    frame = Signal(object)
 
 
 class IdFilterDialog(QDialog):
@@ -176,13 +163,11 @@ class TraceViewerDialog(QWidget):
         self._live_t0: float | None = None
         self._live_index = 0
         self._auto_scroll = True
-        self._pending_live: list[CanFrame] = []
+        # RX thread only appends here. The GUI timer drains it — one queued
+        # signal per frame flooded the event loop on a busy bus.
+        self._live_lock = threading.Lock()
+        self._pending_live: deque[CanFrame] = deque()
         self._live_dropped = 0
-        self._bridge = _LiveBridge(self)
-        # Queued: RX thread must never touch widgets directly.
-        self._bridge.frame.connect(
-            self._queue_live_frame, Qt.ConnectionType.QueuedConnection
-        )
         self._live_flush = QTimer(self)
         # 50ms was chatty under bus load; 100ms keeps UI clickable.
         self._live_flush.setInterval(100)
@@ -204,17 +189,13 @@ class TraceViewerDialog(QWidget):
         self._table.setWordWrap(False)
         self._table.setFont(QFont("Consolas", 9))
         self._table.horizontalHeader().setStretchLastSection(False)
+        # Cap ResizeToContents sampling so large traces stay responsive.
+        self._table.horizontalHeader().setResizeContentsPrecision(128)
         self._table.selectionModel().selectionChanged.connect(self._on_selection)
         self._table.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
-        self._table.horizontalHeader().sectionResized.connect(self._on_column_resized)
+        self._table.clicked.connect(self._on_table_clicked)
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._on_table_context_menu)
-        self._applying_col_widths = False
-        # Debounced header save — Stretch reflow must not overwrite user widths.
-        self._header_save_timer = QTimer(self)
-        self._header_save_timer.setSingleShot(True)
-        self._header_save_timer.setInterval(300)
-        self._header_save_timer.timeout.connect(self._save_header_state)
 
         self._detail = QTextEdit()
         self._detail.setReadOnly(True)
@@ -261,8 +242,8 @@ class TraceViewerDialog(QWidget):
         self.act_clear_dbc.triggered.connect(self._clear_dbc)
         self.act_signal_plot = QAction("Graphic", self)
         self.act_signal_plot.setToolTip(
-            "Pick a DBC signal and plot / list its values over the current Trace "
-            "(offline log or captured Monitor buffer). Requires Load DBC."
+            "Plot DBC signals over the current Trace. "
+            "If a signal row is selected, that curve opens directly."
         )
         self.act_signal_plot.triggered.connect(self._open_signal_plot)
         self.act_signal_plot.setEnabled(False)
@@ -314,7 +295,7 @@ class TraceViewerDialog(QWidget):
         )
         self.btn_tb_graphic = self._make_tool_button(
             self._line_chart_icon(),
-            "Graphic",
+            "Graphic — plot the selected signal",
             self._open_signal_plot,
         )
         self.btn_tb_graphic.setEnabled(False)
@@ -379,12 +360,8 @@ class TraceViewerDialog(QWidget):
             self.act_collapse.blockSignals(True)
             self.act_collapse.setChecked(True)
             self.act_collapse.blockSignals(False)
-            self._applying_col_widths = True
-            try:
-                self._model.set_collapsed(True)
-                self.act_collapse.setText("Expand timeline")
-            finally:
-                self._applying_col_widths = False
+            self._model.set_collapsed(True)
+            self.act_collapse.setText("Expand timeline")
             self._apply_column_widths()
 
         # Defer last-DBC restore so the window can paint before cantools parses
@@ -543,6 +520,8 @@ class TraceViewerDialog(QWidget):
     def _toolbar_start(self) -> None:
         if self._live and self._live_paused:
             self._live_paused = False
+            if not self._live_flush.isActive():
+                self._live_flush.start()
             self._status("Monitor resumed.")
             self._sync_live_actions()
             return
@@ -553,7 +532,8 @@ class TraceViewerDialog(QWidget):
         if not self._live or self._live_paused:
             return
         self._live_paused = True
-        self._pending_live.clear()
+        with self._live_lock:
+            self._pending_live.clear()
         self._status("Monitor paused.")
         self._sync_live_actions()
 
@@ -589,7 +569,6 @@ class TraceViewerDialog(QWidget):
         self._tx_panel.save_to_settings(self._settings)
         self._settings.setValue("trace_viewer/splitter", self._splitter.sizes())
         self._settings.setValue("trace_viewer/collapsed", self._model.is_collapsed())
-        self._save_header_state(self._model.is_collapsed())
 
     def menu_actions(self) -> list[QAction]:
         """Actions for the main-window CAN menu (Trace tools)."""
@@ -604,107 +583,27 @@ class TraceViewerDialog(QWidget):
             self.act_detail,
         ]
 
-    @staticmethod
-    def _header_state_key(collapsed: bool) -> str:
-        # QHeaderView.saveState blob — separate from the old int-list keys.
-        if collapsed:
-            return "trace_viewer/header_state_collapsed"
-        return "trace_viewer/header_state_timeline"
-
-    @staticmethod
-    def _trace_widths_defaults(collapsed: bool) -> tuple[int, ...]:
-        if collapsed:
-            return _TRACE_WIDTHS_COLLAPSED
-        return _TRACE_WIDTHS_TIMELINE
-
-    def _stretch_column(self) -> int:
-        """Last visible column fills the viewport to the right edge."""
-        if self._model.has_dbc_names():
-            return self._model.name_column()
-        return self._model.data_column()
-
-    def _save_header_state(self, collapsed: bool | None = None) -> None:
-        """Write concrete column sizes to QSettings (survives app restart)."""
-        if self._applying_col_widths:
-            return
-        collapsed = self._model.is_collapsed() if collapsed is None else bool(collapsed)
-        expected = len(self._trace_widths_defaults(collapsed))
-        if self._model.columnCount() != expected:
-            return
-        hdr = self._table.horizontalHeader()
-        self._applying_col_widths = True
-        blocked = hdr.blockSignals(True)
-        try:
-            # Stretch sizes are layout-dependent — freeze to Interactive first.
-            for col in range(self._model.columnCount()):
-                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
-            self._settings.setValue(
-                self._header_state_key(collapsed), hdr.saveState()
-            )
-            self._settings.sync()
-        finally:
-            hdr.blockSignals(blocked)
-            self._applying_col_widths = False
-        self._apply_stretch_only()
-
-    def _apply_stretch_only(self) -> None:
-        hdr = self._table.horizontalHeader()
-        stretch = self._stretch_column()
-        blocked = hdr.blockSignals(True)
-        try:
-            for col in range(self._model.columnCount()):
-                mode = (
-                    QHeaderView.ResizeMode.Stretch
-                    if col == stretch
-                    else QHeaderView.ResizeMode.Interactive
-                )
-                hdr.setSectionResizeMode(col, mode)
-        finally:
-            hdr.blockSignals(blocked)
-
     def _apply_column_widths(self) -> None:
-        """Restore QHeaderView state from QSettings; stretch last visible column."""
-        collapsed = self._model.is_collapsed()
+        """Non-Data columns fit content; Data fills the remaining width."""
+        hdr = self._table.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(36)
+        data_col = self._model.data_column()
         name_col = self._model.name_column()
         show_name = self._model.has_dbc_names()
-        hdr = self._table.horizontalHeader()
-        self._applying_col_widths = True
-        self._header_save_timer.stop()
-        blocked = hdr.blockSignals(True)
-        try:
-            for col in range(self._model.columnCount()):
-                self._table.setColumnHidden(col, False)
-            raw = self._settings.value(self._header_state_key(collapsed))
-            restored = False
-            if isinstance(raw, QByteArray) and not raw.isEmpty():
-                restored = bool(hdr.restoreState(raw))
-            if not restored:
-                apply_column_widths(
-                    self._table,
-                    list(self._trace_widths_defaults(collapsed)),
-                    stretch_cols=(),
+        # Mode switch changes Name index — clear leftover hide flags first.
+        for col in range(self._model.columnCount()):
+            self._table.setColumnHidden(col, False)
+        self._table.setColumnHidden(name_col, not show_name)
+        for col in range(self._model.columnCount()):
+            if col == name_col and not show_name:
+                continue
+            if col == data_col:
+                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+            else:
+                hdr.setSectionResizeMode(
+                    col, QHeaderView.ResizeMode.ResizeToContents
                 )
-            self._table.setColumnHidden(name_col, not show_name)
-            stretch = self._stretch_column()
-            for col in range(self._model.columnCount()):
-                mode = (
-                    QHeaderView.ResizeMode.Stretch
-                    if col == stretch
-                    else QHeaderView.ResizeMode.Interactive
-                )
-                hdr.setSectionResizeMode(col, mode)
-        finally:
-            hdr.blockSignals(blocked)
-            # Let Qt finish Stretch layout before accepting user resize saves.
-            QTimer.singleShot(50, self._end_column_apply)
-
-    def _end_column_apply(self) -> None:
-        self._applying_col_widths = False
-
-    def _on_column_resized(self, _logical: int, _old: int, _new: int) -> None:
-        if self._applying_col_widths:
-            return
-        self._header_save_timer.start()
 
     def _on_auto_scroll_toggled(self, enabled: bool) -> None:
         self._auto_scroll = bool(enabled)
@@ -743,19 +642,10 @@ class TraceViewerDialog(QWidget):
         QTimer.singleShot(0, _go)
 
     def _on_collapse_toggled(self, collapsed: bool) -> None:
-        # Save the mode we are leaving first (timeline vs collapsed differ).
-        was_collapsed = self._model.is_collapsed()
-        if was_collapsed != bool(collapsed):
-            self._header_save_timer.stop()
-            self._save_header_state(was_collapsed)
-        self._applying_col_widths = True
-        try:
-            self._model.set_collapsed(collapsed)
-            self.act_collapse.setText(
-                "Expand timeline" if collapsed else "Collapse by ID"
-            )
-        finally:
-            self._applying_col_widths = False
+        self._model.set_collapsed(collapsed)
+        self.act_collapse.setText(
+            "Expand timeline" if collapsed else "Collapse by ID"
+        )
         self._apply_column_widths()
         if not collapsed:
             self._ensure_timeline_auto_scroll()
@@ -840,8 +730,14 @@ class TraceViewerDialog(QWidget):
 
     def _save(self, *, selected_only: bool = False) -> None:
         # Flush pending live frames so Export matches what is on screen.
-        if self._pending_live:
-            self._flush_live_frames()
+        if self._live:
+            # Drain the RX queue so Export matches the bus, not just one tick.
+            while True:
+                with self._live_lock:
+                    left = len(self._pending_live)
+                if left <= 0:
+                    break
+                self._flush_live_frames()
         if selected_only:
             frames = self._selected_frames()
             if not frames:
@@ -928,7 +824,7 @@ class TraceViewerDialog(QWidget):
 
     def _clear_dbc(self) -> None:
         self._dbc = None
-        self._model.set_dbc_names(None)
+        self._model.set_dbc(None)
         self.lbl_dbc.setText("DBC: (none)")
         self.act_signal_plot.setEnabled(False)
         self.btn_tb_graphic.setEnabled(False)
@@ -950,15 +846,34 @@ class TraceViewerDialog(QWidget):
         if old is not None:
             old.close()
         dlg = TraceSignalPlotDialog(
-            self._dbc, frames, settings=self._settings, parent=self
+            self._dbc,
+            frames,
+            settings=self._settings,
+            parent=self,
+            preset=self._selected_signal_keys(),
         )
         self._signal_plot_dialog = dlg
         raise_window(dlg)
 
+    def _selected_signal_keys(self) -> list[tuple[int, str]]:
+        """Expanded signal rows currently selected in the trace table."""
+        sm = self._table.selectionModel()
+        if sm is None:
+            return []
+        out: list[tuple[int, str]] = []
+        seen: set[tuple[int, str]] = set()
+        for index in sm.selectedRows():
+            key = self._model.signal_key_at(index.row())
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            out.append(key)
+        return out
+
     def _apply_dbc(self, path: str, *, remember: bool) -> None:
         dbc = DbcDatabase(path)
         self._dbc = dbc
-        self._model.set_dbc_names(dbc.message_names())
+        self._model.set_dbc(dbc)
         self.lbl_dbc.setText(f"DBC: {Path(path).name} ({dbc.message_count} msgs)")
         self.act_signal_plot.setEnabled(True)
         self.btn_tb_graphic.setEnabled(True)
@@ -970,7 +885,8 @@ class TraceViewerDialog(QWidget):
         self._on_selection()
 
     def _clear_table(self) -> None:
-        self._pending_live.clear()
+        with self._live_lock:
+            self._pending_live.clear()
         self._live_dropped = 0
         self._model.clear()
         self._detail.clear()
@@ -1035,10 +951,12 @@ class TraceViewerDialog(QWidget):
         self._path = ""
         self._live_index = 0
         self._live_t0 = None
-        self._pending_live.clear()
+        with self._live_lock:
+            self._pending_live.clear()
         self._live_dropped = 0
         self._live = True
         self._live_paused = False
+        self._live_flush.start()
         self._transport.add_listener(self._on_can_frame)
         self._status("Monitor started — waiting for CAN frames…")
         self._sync_live_actions()
@@ -1051,7 +969,8 @@ class TraceViewerDialog(QWidget):
         self._live = False
         self._live_paused = False
         self._live_flush.stop()
-        self._pending_live.clear()
+        with self._live_lock:
+            self._pending_live.clear()
         self._live_dropped = 0
         if self._transport is not None:
             try:
@@ -1061,33 +980,35 @@ class TraceViewerDialog(QWidget):
         self._sync_live_actions()
 
     def _on_can_frame(self, frame: CanFrame) -> None:
-        # Called from CAN RX thread — hop to GUI via queued signal.
-        if self._live and not self._live_paused:
-            self._bridge.frame.emit(frame)
-
-    @Slot(object)
-    def _queue_live_frame(self, frame: object) -> None:
-        """GUI thread: buffer frames; flush on a timer so high bus load can't freeze UI."""
-        if not self._live or not isinstance(frame, CanFrame):
+        # CAN RX thread: never touch widgets. Timer on the GUI thread drains.
+        if not self._live or self._live_paused:
             return
-        self._pending_live.append(frame)
-        # Cap backlog under error-frame storms / bus floods.
-        if len(self._pending_live) > 4000:
-            overflow = len(self._pending_live) - 2000
-            self._live_dropped += overflow
-            self._pending_live = self._pending_live[overflow:]
-        if not self._live_flush.isActive():
-            self._live_flush.start()
+        with self._live_lock:
+            self._pending_live.append(frame)
+            # Cap backlog under error-frame storms / bus floods.
+            overflow = len(self._pending_live) - 8000
+            if overflow > 0:
+                for _ in range(overflow):
+                    self._pending_live.popleft()
+                self._live_dropped += overflow
 
     def _flush_live_frames(self) -> None:
         if not self._live:
             self._live_flush.stop()
-            self._pending_live.clear()
+            with self._live_lock:
+                self._pending_live.clear()
             return
-        batch = self._pending_live
-        self._pending_live = []
+        # Bound work per tick so a burst cannot freeze the GUI for a full second.
+        with self._live_lock:
+            take = min(len(self._pending_live), 2500)
+            if take <= 0:
+                batch: list[CanFrame] = []
+            else:
+                batch = [self._pending_live.popleft() for _ in range(take)]
         if not batch:
-            self._live_flush.stop()
+            # Keep the timer running while Monitor is live. Stopping on an
+            # empty tick (Pause clears the queue) left Resume with nowhere
+            # to drain new frames until Stop + Start.
             return
         out: list[TraceFrame] = []
         now_wall = time.time()
@@ -1196,19 +1117,14 @@ class TraceViewerDialog(QWidget):
             # Large timeline freezes the view; collapse-by-ID stays usable (PCAN Receive style).
             large = len(frames) >= 80_000
             if large and not self._model.is_collapsed():
-                self._save_header_state(False)
                 self.act_collapse.blockSignals(True)
                 self.act_collapse.setChecked(True)
                 self.act_collapse.blockSignals(False)
-                self._applying_col_widths = True
-                try:
-                    self._model.set_collapsed(True)
-                    self.act_collapse.setText("Expand timeline")
-                finally:
-                    self._applying_col_widths = False
+                self._model.set_collapsed(True)
+                self.act_collapse.setText("Expand timeline")
             self._model.set_frames(frames)
             if self._dbc is not None:
-                self._model.set_dbc_names(self._dbc.message_names())
+                self._model.set_dbc(self._dbc)
             self._apply_column_widths()
             if self.edt_text.text().strip():
                 self._apply_text_filter()
@@ -1369,6 +1285,15 @@ class TraceViewerDialog(QWidget):
         self._last_status_note = key
         self._status("; ".join(notes))
 
+    def _on_table_clicked(self, index) -> None:
+        """Click Name column [+]/[-] to expand/collapse DBC signals."""
+        if not index.isValid() or self._model.is_signal_row(index.row()):
+            return
+        if index.column() != self._model.name_column():
+            return
+        if self._model.can_expand(index.row()):
+            self._model.toggle_expand(index.row())
+
     def _on_selection(self, *_args) -> None:
         if not self.act_detail.isChecked():
             return
@@ -1376,12 +1301,12 @@ class TraceViewerDialog(QWidget):
         if not indexes:
             self._detail.clear()
             return
-        fr = self._model.frame_at(indexes[0].row())
+        row = indexes[0].row()
+        fr = self._model.frame_at(row)
         if fr is None:
             self._detail.clear()
             return
         disp_name = self._model.display_name(fr)
-        row = indexes[0].row()
         if self._model.time_delta_mode():
             dt = self._model.delta_ms_at(row)
             t_txt = "Δt=—" if dt is None else f"Δt={dt:.3f}ms"
