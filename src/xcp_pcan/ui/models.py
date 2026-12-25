@@ -331,21 +331,6 @@ class WatchTableModel(QAbstractItemModel):
             return "yes" if var.writable else "no"
         return None
 
-
-def _sample_cells(sample: PollSample) -> dict[int, str]:
-    """Format once per sample; the view asks data() many times per paint."""
-    raw = sample.raw.hex(" ").upper() if sample.raw else ""
-    if sample.physical is None:
-        phys = ""
-    elif isinstance(sample.physical, float):
-        phys = f"{sample.physical:.6g}"
-    else:
-        phys = str(sample.physical)
-    wall = datetime.datetime.fromtimestamp(sample.timestamp).strftime("%H:%M:%S.%f")[:-3]
-    if sample.ecu_timestamp is not None:
-        wall = f"{wall} (ecu={sample.ecu_timestamp})"
-    return {2: raw, 3: phys, 6: wall, 7: sample.error or ""}
-
     def _rebuild(self) -> None:
         root = _WatchNode()
         root.kind = "group"
@@ -395,3 +380,18 @@ def _sample_cells(sample: PollSample) -> dict[int, str]:
         if node is None or node is self._root:
             return QModelIndex()
         return self.createIndex(node.row, 0, node)
+
+
+def _sample_cells(sample: PollSample) -> dict[int, str]:
+    """Format once per sample; the view asks data() many times per paint."""
+    raw = sample.raw.hex(" ").upper() if sample.raw else ""
+    if sample.physical is None:
+        phys = ""
+    elif isinstance(sample.physical, float):
+        phys = f"{sample.physical:.6g}"
+    else:
+        phys = str(sample.physical)
+    wall = datetime.datetime.fromtimestamp(sample.timestamp).strftime("%H:%M:%S.%f")[:-3]
+    if sample.ecu_timestamp is not None:
+        wall = f"{wall} (ecu={sample.ecu_timestamp})"
+    return {2: raw, 3: phys, 6: wall, 7: sample.error or ""}
